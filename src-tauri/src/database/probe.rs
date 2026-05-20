@@ -10,9 +10,99 @@
 //!
 //! 事件 payload [`ProbeEvent`] 通过 tauri `db-probe-update` 事件 emit 给前端。
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use serde::Serialize;
 
 use crate::database::{ConnectionManager, DatabaseInfo};
+
+/// 上一次成功"枚举"出的 Redis 虚拟 db 列表，按连接 id 缓存。
+///
+/// 设计意图：周期探活只走 PING，**不再每 3 分钟跑一轮 `KEYS dbN:*`**
+/// 把 Redis 打爆——`KEYS` 在线上数据库是公认的反模式，会阻塞单线程
+/// 服务。真正的"哪些虚拟 db 有数据"由用户主动展开连接树时
+/// （`get_databases`）通过 `redis_enumerate_virtual_dbs` 做一次有界 SCAN
+/// 写入这里，探活复用即可。
+static REDIS_DB_SNAPSHOT: OnceLock<Mutex<HashMap<String, Vec<DatabaseInfo>>>> = OnceLock::new();
+
+fn snapshot_map() -> &'static Mutex<HashMap<String, Vec<DatabaseInfo>>> {
+    REDIS_DB_SNAPSHOT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn cache_redis_virtual_dbs(connection_id: &str, dbs: Vec<DatabaseInfo>) {
+    let mut guard = snapshot_map().lock().unwrap_or_else(|p| p.into_inner());
+    guard.insert(connection_id.to_string(), dbs);
+}
+
+pub fn cached_redis_virtual_dbs(connection_id: &str) -> Option<Vec<DatabaseInfo>> {
+    let guard = snapshot_map().lock().unwrap_or_else(|p| p.into_inner());
+    guard.get(connection_id).cloned()
+}
+
+pub fn clear_cached_redis_virtual_dbs(connection_id: &str) {
+    let mut guard = snapshot_map().lock().unwrap_or_else(|p| p.into_inner());
+    guard.remove(connection_id);
+}
+
+/// 用 `SCAN` 有界地枚举哪些虚拟 db 前缀（约定 `dbN:`）下存在 key。
+///
+/// 对每个候选前缀，**最多扫描 `max_keys` 个 key**——这是项目级的折中：
+/// - 真实数据通常分布广泛，一般几百个 key 内就能撞到目标前缀；
+/// - 即便撞不到、把所有 batch 都跑完，`SCAN` 也是**非阻塞**的（Redis 在
+///   batch 之间可以服务其它客户端），不会像 `KEYS` 那样卡死服务；
+/// - 给一个上限避免极端情况下扫满整个亿级 keyspace。
+pub fn redis_enumerate_virtual_dbs(
+    conn: &mut redis::Connection,
+    db_count: i64,
+    max_keys: u64,
+) -> Vec<DatabaseInfo> {
+    let mut databases = vec![DatabaseInfo {
+        name: "db0".to_string(),
+        tables: vec![],
+    }];
+
+    let batch_count: u64 = 1000;
+    let max_batches = max_keys.div_ceil(batch_count).max(1);
+
+    for i in 1..db_count {
+        let pattern = format!("db{}:*", i);
+        let mut cursor: u64 = 0;
+        let mut found = false;
+
+        for _ in 0..max_batches {
+            let scan: Result<(u64, Vec<String>), _> = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(&pattern)
+                .arg("COUNT")
+                .arg(batch_count)
+                .query(conn);
+
+            let (next_cursor, keys) = match scan {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            if !keys.is_empty() {
+                found = true;
+                break;
+            }
+            if next_cursor == 0 {
+                break;
+            }
+            cursor = next_cursor;
+        }
+
+        if found {
+            databases.push(DatabaseInfo {
+                name: format!("db{}", i),
+                tables: vec![],
+            });
+        }
+    }
+
+    databases
+}
 
 /// 探活的最终结果。
 #[derive(Debug, Clone)]
@@ -134,34 +224,30 @@ impl DbProbe for RedisProbe {
         "redis"
     }
 
+    /// 周期探活：只做 PING 验活，**不再扫 key 空间**。
+    ///
+    /// 早期实现会对每个连接周期性跑 15 条 `KEYS dbN:*`，相当于把
+    /// 桌面工具当成 Redis 压测器；这里改为：
+    /// - `PING` 一下判断连接存活；
+    /// - 数据库列表直接返回 `get_databases` 留下的缓存（首次/用户主动
+    ///   展开时才会真做有界 SCAN，见 `redis_enumerate_virtual_dbs`）。
     fn list_databases(&self, connection_id: &str) -> Result<Vec<DatabaseInfo>, String> {
-        use redis::Commands;
-
         let acquired = ConnectionManager::acquire_redis_conn(connection_id)?;
         let mut redis_conn = acquired.conn;
 
-        // 跟 commands/database.rs 的现有 get_databases 一致：约定 config:databases 键存数据库数
-        let db_count: i64 = redis_conn.get("config:databases").unwrap_or(16);
-
-        let mut databases = vec![DatabaseInfo {
-            name: "db0".to_string(),
-            tables: vec![],
-        }];
-
-        for i in 1..db_count {
-            let key_pattern = format!("db{}:*", i);
-            let keys: Vec<String> = redis::cmd("KEYS")
-                .arg(&key_pattern)
-                .query(&mut redis_conn)
-                .unwrap_or_default();
-            if !keys.is_empty() {
-                databases.push(DatabaseInfo {
-                    name: format!("db{}", i),
-                    tables: vec![],
-                });
-            }
+        let pong: String = redis::cmd("PING")
+            .query(&mut redis_conn)
+            .map_err(|e| format!("Redis PING 失败: {}", e))?;
+        if pong != "PONG" {
+            return Err(format!("Redis PING 返回异常: {}", pong));
         }
-        Ok(databases)
+
+        Ok(cached_redis_virtual_dbs(connection_id).unwrap_or_else(|| {
+            vec![DatabaseInfo {
+                name: "db0".to_string(),
+                tables: vec![],
+            }]
+        }))
     }
 }
 

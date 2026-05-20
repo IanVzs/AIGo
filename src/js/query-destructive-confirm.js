@@ -44,7 +44,12 @@
         'COPY',
         'MOVE',
         'SLAVEOF',
-        'REPLICAOF'
+        'REPLICAOF',
+        // 下面这些不"删数据"，但会阻塞 Redis 单线程服务（生产环境反模式）：
+        // KEYS    O(N) 全量扫描，几十万 key 起就足以让其它客户端超时；
+        // FLUSHDB / FLUSHALL 已经在上面，但仍保留；
+        // DEBUG / WAIT / CLUSTER 之类酌情可以再补。建议用 SCAN 替换 KEYS。
+        'KEYS'
       ],
       /** 前两 token 联合判断（均大写），如 CONFIG SET、MEMORY PURGE */
       destructivePairs: [
@@ -71,12 +76,15 @@
           })
           .join('、');
         return (
-          '⚠️ 检测到危险操作\n\n' +
-          '该 Redis 命令可能删除数据、清空库或改变服务状态（单命令如 ' +
+          '⚠️ 检测到高风险操作\n\n' +
+          '该 Redis 命令可能：删除数据 / 清空库 / 改变服务状态，' +
+          '或者 阻塞单线程服务（如 KEYS 在大 keyspace 下会拖垮整个实例，' +
+          '生产环境请改用 SCAN）。\n\n' +
+          '涉及命令包括：' +
           commands.slice(0, 8).join('、') +
-          ' 等；组合命令如 ' +
+          '... 以及 ' +
           pairStr +
-          '）\n\n' +
+          '。\n\n' +
           '确定要执行吗？'
         );
       }

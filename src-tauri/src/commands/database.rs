@@ -189,30 +189,21 @@ pub async fn get_databases(
     } else if conn.db_type == "redis" {
         log!("使用 Redis 真实数据");
         let mut redis_conn = acquire_redis_for_command(&app, &connection_id)?;
-        
+
         let db_count: i64 = redis_conn.get("config:databases").unwrap_or(16);
-        
-        let mut database_infos = Vec::new();
-        database_infos.push(DatabaseInfo {
-            name: "db0".to_string(),
-            tables: vec![],
-        });
-        
-        for i in 1..db_count {
-            let key_pattern = format!("db{}:*", i);
-            let keys: Vec<String> = redis::cmd("KEYS")
-                .arg(&key_pattern)
-                .query(&mut redis_conn)
-                .unwrap_or_default();
-            
-            if !keys.is_empty() {
-                database_infos.push(DatabaseInfo {
-                    name: format!("db{}", i),
-                    tables: vec![],
-                });
-            }
-        }
-        
+
+        // 用有界 SCAN 代替 KEYS db{i}:*，避免阻塞线上 Redis。
+        // 上限 50_000 个 key/前缀：撞到 → 标记存在；扫完无匹配 → 视为空。
+        let database_infos = crate::database::probe::redis_enumerate_virtual_dbs(
+            &mut redis_conn,
+            db_count,
+            50_000,
+        );
+
+        // 刷新探活路径用的缓存（探活只 PING，靠这份快照渲染树）。
+        crate::database::probe::cache_redis_virtual_dbs(&connection_id, database_infos.clone());
+
+        log!("Redis 虚拟 db 枚举完成: {} 个", database_infos.len());
         Ok(database_infos)
     } else if conn.db_type == "postgres" || conn.db_type == "postgresql" {
         let default_db = pg_default_db_of(&connection_id)?;
