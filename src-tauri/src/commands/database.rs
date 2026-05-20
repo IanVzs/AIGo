@@ -200,12 +200,13 @@ pub async fn get_databases(
 
         let db_count: i64 = redis_conn.get("config:databases").unwrap_or(16);
 
-        // 用单遍 SCAN 枚举存在数据的 dbN: 前缀（旧实现按 15 个前缀分别扫，
-        // 远端 Redis 上 RTT 大时能拖到 30s+）。
+        // 用单遍 SCAN 枚举存在数据的 dbN: 前缀（远端 Redis 上 RTT 大时旧逻辑能拖到 30s+）。
+        // 预算 20k key + 1.5s 挂壁钟兜底；用户主动声明的 db 由下面的合并保证可见，
+        // 不依赖完整扫描。
         let mut database_infos = crate::database::probe::redis_enumerate_virtual_dbs(
             &mut redis_conn,
             db_count,
-            50_000,
+            20_000,
         );
 
         // 合并用户主动声明的虚拟 db（即便里面还没写过数据也要保留在树里）。

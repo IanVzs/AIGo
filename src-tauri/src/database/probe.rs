@@ -51,11 +51,13 @@ pub fn clear_cached_databases(connection_id: &str) {
 ///
 /// 关键点：
 /// - **整个 keyspace 只走一遍**，每个 batch 拿到的 key 客户端就地解析
-///   `dbN:` 前缀，把见到的 N 都收下；不再像旧实现那样按 15 个前缀分 15 轮扫，
-///   远端 Redis 上 RTT 数十毫秒时旧逻辑会拖到 30 秒+。
-/// - 总预算 `max_keys`，到了就停（防止极端 keyspace 拖死）。
-/// - **快速退出**：扫了一定量 key 但完全没见过 `dbN:` 前缀，说明该 Redis
-///   不用这个命名约定，直接返回 `[db0]`，不再浪费时间。
+///   `dbN:` 前缀，把见到的 N 都收下；不再像旧实现那样按 15 个前缀分 15 轮扫。
+/// - 多层兜底防止卡死：
+///   · 总 key 预算 `max_keys`
+///   · 候选 db 全找齐 → 早停
+///   · 已扫一定量没见过 `dbN:` → 早停（该 Redis 多半不用此约定）
+///   · 挂壁钟 1.5 秒兜底 → 网络再差也不会让用户对着 spinner 死等
+/// - 全程 INFO 级日志，方便你后续在线上排查是哪一环节卡住。
 /// - SCAN 本身非阻塞，每 batch 之间 Redis 可服务其它客户端。
 pub fn redis_enumerate_virtual_dbs(
     conn: &mut redis::Connection,
@@ -63,9 +65,13 @@ pub fn redis_enumerate_virtual_dbs(
     max_keys: u64,
 ) -> Vec<DatabaseInfo> {
     use std::collections::BTreeSet;
+    use std::time::{Duration, Instant};
 
-    const BATCH_COUNT: u64 = 1000;
+    // 单次 SCAN 让 Redis 走 ~2000 个槽位；大一些减少远端 RTT 次数，
+    // 但保留"非阻塞"的语义（不至于让 Redis 单批阻塞太久）。
+    const BATCH_COUNT: u64 = 2000;
     const EARLY_EXIT_THRESHOLD: u64 = 5_000;
+    const WALL_CLOCK_BUDGET: Duration = Duration::from_millis(1500);
 
     let max_db = db_count.max(1);
     let mut found: BTreeSet<i64> = BTreeSet::new();
@@ -73,9 +79,22 @@ pub fn redis_enumerate_virtual_dbs(
 
     let mut cursor: u64 = 0;
     let mut scanned: u64 = 0;
+    let mut round_trips: u32 = 0;
+    let started = Instant::now();
 
     loop {
         if scanned >= max_keys {
+            println!(
+                "[REDIS] enumerate: 按 key 预算停止 (scanned={}, rounds={}, elapsed={:?})",
+                scanned, round_trips, started.elapsed()
+            );
+            break;
+        }
+        if started.elapsed() >= WALL_CLOCK_BUDGET {
+            println!(
+                "[REDIS] enumerate: 按时间预算停止 ({}ms scanned={}, rounds={})",
+                WALL_CLOCK_BUDGET.as_millis(), scanned, round_trips
+            );
             break;
         }
 
@@ -84,10 +103,14 @@ pub fn redis_enumerate_virtual_dbs(
             .arg("COUNT")
             .arg(BATCH_COUNT)
             .query(conn);
+        round_trips += 1;
 
         let (next_cursor, keys) = match scan {
             Ok(v) => v,
-            Err(_) => break,
+            Err(e) => {
+                println!("[REDIS] enumerate: SCAN 出错 (round={}): {}", round_trips, e);
+                break;
+            }
         };
 
         scanned += keys.len() as u64;
@@ -105,18 +128,31 @@ pub fn redis_enumerate_virtual_dbs(
 
         // 早停 #1：候选 db 全找齐
         if (found.len() as i64) >= max_db {
+            println!("[REDIS] enumerate: 全找齐, rounds={}", round_trips);
             break;
         }
-        // 早停 #2：扫到一定量都没见过 dbN: —— 该 Redis 多半不用此约定，
-        // 没必要再花时间扫剩下的 keyspace
+        // 早停 #2：扫到一定量都没见过 dbN: —— 该 Redis 多半不用此约定
         if scanned >= EARLY_EXIT_THRESHOLD && found.len() == 1 {
+            println!(
+                "[REDIS] enumerate: 早停#2 该 Redis 不用 dbN: 约定 (rounds={})",
+                round_trips
+            );
             break;
         }
         if next_cursor == 0 {
+            println!("[REDIS] enumerate: 全 keyspace 已扫完 (rounds={})", round_trips);
             break;
         }
         cursor = next_cursor;
     }
+
+    println!(
+        "[REDIS] enumerate: 完成 found={} scanned={} rounds={} elapsed={:?}",
+        found.len(),
+        scanned,
+        round_trips,
+        started.elapsed()
+    );
 
     found
         .into_iter()
