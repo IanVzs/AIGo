@@ -29,10 +29,14 @@ pub struct TableField {
 }
 
 // 表数据响应
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TableDataResponse {
     pub table_name: String,
     pub data: Vec<serde_json::Value>,
     pub total: usize,
     pub total_exact: bool,
+    /// 该次结果是否在后端被截断（防止 `SELECT * FROM huge_table` 把桌面 OOM）。
+    /// `None` 表示与本机制无关；`Some(true)` 表示已截断；`Some(false)` 表示未触发截断。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
 }

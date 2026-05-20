@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::database::DatabaseConnection;
 use mysql::prelude::Queryable;
-use mysql::{OptsBuilder, Pool, PooledConn};
+use mysql::{OptsBuilder, Pool, PoolConstraints, PoolOpts, PooledConn};
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
 use r2d2_postgres::PostgresConnectionManager;
@@ -14,6 +14,11 @@ const MYSQL_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MYSQL_TCP_KEEPALIVE_MS: u32 = 5_000;
 #[cfg(target_os = "linux")]
 const MYSQL_TCP_USER_TIMEOUT_MS: u32 = 15_000;
+
+// 桌面工具尺寸：每个连接最多 4 个长连接到 MySQL 服务端（默认会到 100，
+// 配几个连接就轻松上千，对生产 MySQL 是负担）。与 PG 的 `PG_POOL_MAX_SIZE` 对齐。
+const MYSQL_POOL_MIN_SIZE: usize = 1;
+const MYSQL_POOL_MAX_SIZE: usize = 4;
 
 const PG_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const PG_KEEPALIVE_IDLE: Duration = Duration::from_secs(5);
@@ -93,7 +98,7 @@ impl ConnectionManager {
             let mut pg_pools = Self::get_pg_pools_map().lock().unwrap();
             pg_pools.retain(|k, _| !k.starts_with(&format!("{}|", connection_id)));
             // 同步清掉 Redis 虚拟 db 快照，避免下次添加同名连接时拿到旧数据。
-            crate::database::probe::clear_cached_redis_virtual_dbs(connection_id);
+            crate::database::probe::clear_cached_databases(connection_id);
             Ok(format!("连接 {} 已断开", conn.name))
         } else {
             Err("连接不存在".to_string())
@@ -125,9 +130,13 @@ impl ConnectionManager {
         drop(connections);
         let opts = mysql::Opts::from_url(&conn.url)
             .map_err(|e| format!("连接 URL 解析失败: {}", e))?;
+        let pool_constraints =
+            PoolConstraints::new(MYSQL_POOL_MIN_SIZE, MYSQL_POOL_MAX_SIZE)
+                .expect("MYSQL_POOL_MIN_SIZE 必须 <= MYSQL_POOL_MAX_SIZE");
         let opts = OptsBuilder::from_opts(opts)
             .tcp_connect_timeout(Some(MYSQL_TCP_CONNECT_TIMEOUT))
-            .tcp_keepalive_time_ms(Some(MYSQL_TCP_KEEPALIVE_MS));
+            .tcp_keepalive_time_ms(Some(MYSQL_TCP_KEEPALIVE_MS))
+            .pool_opts(PoolOpts::default().with_constraints(pool_constraints));
         #[cfg(target_os = "linux")]
         let opts = opts.tcp_user_timeout_ms(Some(MYSQL_TCP_USER_TIMEOUT_MS));
         let pool = mysql::Pool::new(opts)

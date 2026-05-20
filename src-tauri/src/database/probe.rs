@@ -17,30 +17,32 @@ use serde::Serialize;
 
 use crate::database::{ConnectionManager, DatabaseInfo};
 
-/// 上一次成功"枚举"出的 Redis 虚拟 db 列表，按连接 id 缓存。
+/// 上一次成功"枚举"出的库/表列表，按连接 id 缓存（**适用于所有 db type**）。
 ///
-/// 设计意图：周期探活只走 PING，**不再每 3 分钟跑一轮 `KEYS dbN:*`**
-/// 把 Redis 打爆——`KEYS` 在线上数据库是公认的反模式，会阻塞单线程
-/// 服务。真正的"哪些虚拟 db 有数据"由用户主动展开连接树时
-/// （`get_databases`）通过 `redis_enumerate_virtual_dbs` 做一次有界 SCAN
-/// 写入这里，探活复用即可。
-static REDIS_DB_SNAPSHOT: OnceLock<Mutex<HashMap<String, Vec<DatabaseInfo>>>> = OnceLock::new();
+/// 设计意图：
+/// - 周期探活只做 cheap 心跳（Redis PING / MySQL `SELECT 1` / PG `SELECT 1`），
+///   **不再每 180 秒批量跑 `KEYS dbN:*` / `SHOW DATABASES + SHOW TABLES`**
+///   把生产 DB 打爆。
+/// - 真正的"库/表列表"由用户主动展开连接树时（`get_databases`）做一次枚举
+///   写入这里，探活复用、前端缓存读取。
+/// - 用户想看新表？右键 →「刷新」走 `get_databases` 重新刷写本缓存。
+static DB_SNAPSHOT: OnceLock<Mutex<HashMap<String, Vec<DatabaseInfo>>>> = OnceLock::new();
 
 fn snapshot_map() -> &'static Mutex<HashMap<String, Vec<DatabaseInfo>>> {
-    REDIS_DB_SNAPSHOT.get_or_init(|| Mutex::new(HashMap::new()))
+    DB_SNAPSHOT.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn cache_redis_virtual_dbs(connection_id: &str, dbs: Vec<DatabaseInfo>) {
+pub fn cache_databases(connection_id: &str, dbs: Vec<DatabaseInfo>) {
     let mut guard = snapshot_map().lock().unwrap_or_else(|p| p.into_inner());
     guard.insert(connection_id.to_string(), dbs);
 }
 
-pub fn cached_redis_virtual_dbs(connection_id: &str) -> Option<Vec<DatabaseInfo>> {
+pub fn cached_databases(connection_id: &str) -> Option<Vec<DatabaseInfo>> {
     let guard = snapshot_map().lock().unwrap_or_else(|p| p.into_inner());
     guard.get(connection_id).cloned()
 }
 
-pub fn clear_cached_redis_virtual_dbs(connection_id: &str) {
+pub fn clear_cached_databases(connection_id: &str) {
     let mut guard = snapshot_map().lock().unwrap_or_else(|p| p.into_inner());
     guard.remove(connection_id);
 }
@@ -136,30 +138,20 @@ impl DbProbe for MysqlProbe {
         "mysql"
     }
 
+    /// 周期探活：只跑一次 `SELECT 1` 验活。
+    ///
+    /// 早期实现会对每个连接周期性跑 `SHOW DATABASES` + 对每个用户库再来
+    /// `USE` / `SHOW TABLES`——50 个库就是 ~100 条 metadata 查询/3 分钟，
+    /// 用户感知不到、但会一直打到生产 MySQL。改成单条 `SELECT 1` 即可
+    /// 判断存活；库/表列表用 `get_databases` 维护的快照渲染。
     fn list_databases(&self, connection_id: &str) -> Result<Vec<DatabaseInfo>, String> {
         use mysql::prelude::*;
 
         let mut conn = ConnectionManager::get_mysql_conn(connection_id)?;
-        let dbs: Vec<String> = conn
-            .query("SHOW DATABASES")
-            .map_err(|e| format!("查询数据库列表失败: {}", e))?;
+        conn.query_drop("SELECT 1")
+            .map_err(|e| format!("MySQL 心跳失败: {}", e))?;
 
-        let mut result = Vec::new();
-        for db in dbs {
-            if matches!(
-                db.as_str(),
-                "information_schema" | "mysql" | "performance_schema" | "sys"
-            ) {
-                continue;
-            }
-            let use_q = format!("USE `{}`", db);
-            if conn.query_drop(&use_q).is_err() {
-                continue;
-            }
-            let tables: Vec<String> = conn.query("SHOW TABLES").unwrap_or_default();
-            result.push(DatabaseInfo { name: db, tables });
-        }
-        Ok(result)
+        Ok(cached_databases(connection_id).unwrap_or_default())
     }
 }
 
@@ -170,50 +162,24 @@ impl DbProbe for PostgresProbe {
         "postgres"
     }
 
+    /// 周期探活：默认 db 上跑一次 `SELECT 1` 验活，库/表列表用快照。
+    ///
+    /// 早期实现每次都查 `pg_database` + `pg_tables`——虽然单次很轻，
+    /// 同样属于"用户感知不到的周期查询"。改成 `SELECT 1`，列表交由
+    /// 用户主动展开/刷新时的 `get_databases` 维护。
     fn list_databases(&self, connection_id: &str) -> Result<Vec<DatabaseInfo>, String> {
         let conn_info = ConnectionManager::get_connection(connection_id)?;
         let default_db = crate::database::manager::extract_pg_default_db(&conn_info.url)
             .ok_or_else(|| "PG 连接 URL 中必须指定默认数据库名".to_string())?;
 
-        let acquired =
-            ConnectionManager::acquire_pg_conn(connection_id, &default_db)?;
+        let acquired = ConnectionManager::acquire_pg_conn(connection_id, &default_db)?;
         let mut client = acquired.conn;
 
-        // 列所有非模板、允许连接的数据库
-        let db_rows = client
-            .query(
-                "SELECT datname FROM pg_database \
-                 WHERE datistemplate = false AND datallowconn = true \
-                 ORDER BY datname",
-                &[],
-            )
-            .map_err(|e| format!("查询 PG 数据库列表失败: {}", e))?;
-        let db_names: Vec<String> =
-            db_rows.iter().map(|r| r.get::<_, String>(0)).collect();
+        client
+            .simple_query("SELECT 1")
+            .map_err(|e| format!("PG 心跳失败: {}", e))?;
 
-        // 仅对默认 db 预填表列表，其他 db 留空（按设计：lazy 加载）
-        let default_tables: Vec<String> = client
-            .query(
-                "SELECT tablename FROM pg_tables \
-                 WHERE schemaname NOT IN ('pg_catalog', 'information_schema') \
-                 ORDER BY tablename",
-                &[],
-            )
-            .map_err(|e| format!("查询 PG 表列表失败: {}", e))?
-            .iter()
-            .map(|r| r.get::<_, String>(0))
-            .collect();
-
-        let mut result = Vec::new();
-        for name in db_names {
-            let tables = if name == default_db {
-                default_tables.clone()
-            } else {
-                vec![]
-            };
-            result.push(DatabaseInfo { name, tables });
-        }
-        Ok(result)
+        Ok(cached_databases(connection_id).unwrap_or_default())
     }
 }
 
@@ -242,7 +208,7 @@ impl DbProbe for RedisProbe {
             return Err(format!("Redis PING 返回异常: {}", pong));
         }
 
-        Ok(cached_redis_virtual_dbs(connection_id).unwrap_or_else(|| {
+        Ok(cached_databases(connection_id).unwrap_or_else(|| {
             vec![DatabaseInfo {
                 name: "db0".to_string(),
                 tables: vec![],

@@ -343,6 +343,7 @@ function setResultStatus(tabId, response, source) {
   const loaded = data.length;
   const total = Number(response && response.total);
   const totalExact = !!(response && (response.total_exact === true || response.totalExact === true));
+  const truncated = !!(response && response.truncated === true);
 
   if (source === 'browse') {
     const page = activeTab && activeTab.page ? activeTab.page : 1;
@@ -359,6 +360,14 @@ function setResultStatus(tabId, response, source) {
     return;
   }
 
+  if (truncated) {
+    // 5000 行硬上限触发：明确提醒用户加 LIMIT，避免他们误以为表里就这么多数据
+    setDataStatus(
+      tabId,
+      `⚠️ 已截断：仅展示前 ${formatRowCount(loaded)} 行（后端为防 OOM 设 5000 行上限）。请在 SQL 末尾加 LIMIT 限定范围。`
+    );
+    return;
+  }
   setDataStatus(tabId, `查询返回 ${formatRowCount(loaded)} 行`);
 }
 
@@ -1154,6 +1163,13 @@ function createDatabaseItem(db, connectionId, dbType) {
       }
     });
   }
+
+  // 数据库节点右键：刷新该 db 的表列表（覆盖 MySQL / PG / Redis）
+  databaseHeader.addEventListener('contextmenu', function(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    showDatabaseContextMenu(e, connectionId, dbType, db.name, databaseItem, tableList);
+  });
   
   if (db.tables && db.tables.length > 0) {
     db.tables.forEach(tableName => {
@@ -1336,6 +1352,80 @@ function createRedisConsoleTab(connectionId, dbName) {
   return tabId;
 }
 
+function showDatabaseContextMenu(e, connectionId, dbType, dbName, databaseItem, tableList) {
+  document.querySelector('.connection-context-menu')?.remove();
+
+  const menu = document.createElement('div');
+  menu.className = 'connection-context-menu';
+  menu.style.cssText = `
+    position: fixed;
+    left: ${e.pageX}px;
+    top: ${e.pageY}px;
+    z-index: 1000;
+    background: var(--bg-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+    padding: 4px 0;
+    min-width: 160px;
+  `;
+  menu.innerHTML = `
+    <div class="menu-item" data-action="refresh-tables" title="重新拉取该库下的表列表">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <polyline points="1 4 1 10 7 10"></polyline>
+        <polyline points="23 20 23 14 17 14"></polyline>
+        <path d="M3.51 15a9 9 0 0 0 14.85 3.36L23 14"></path>
+        <path d="M20.49 9a9 9 0 0 0-14.85-3.36L1 10"></path>
+      </svg>
+      刷新表列表
+    </div>
+  `;
+  menu.querySelectorAll('.menu-item').forEach(item => {
+    item.style.cssText = 'padding: 8px 12px; cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 13px;';
+    item.addEventListener('mouseenter', function() { this.style.background = 'var(--bg-hover)'; });
+    item.addEventListener('mouseleave', function() { this.style.background = 'transparent'; });
+  });
+  document.body.appendChild(menu);
+
+  menu.querySelector('[data-action="refresh-tables"]').addEventListener('click', async function() {
+    menu.remove();
+    if (!databaseItem.classList.contains('expanded')) {
+      databaseItem.classList.add('expanded');
+      databaseItem.querySelector('.database-header')?.classList.add('expanded');
+    }
+    tableList.innerHTML = '<div class="tree-loading-row"><span class="db-spinner db-spinner--sm"></span> 正在刷新表列表...</div>';
+    try {
+      const { invoke } = getTauriApi();
+      if (dbType === 'postgres' || dbType === 'postgresql') {
+        // PG 走现有的 lazy 加载路径，逻辑里会清空并重填 tableList
+        databaseItem.dataset.pgTablesLoaded = 'false';
+        await lazyLoadPgTables(databaseItem, tableList, connectionId, dbName);
+      } else {
+        // MySQL / Redis 的表列表是跟随 get_databases 一起返回的；
+        // 这里重新拉一次整个连接的库列表，然后从中抽出对应 db 的 tables。
+        const databases = await invoke('get_databases', { connectionId: connectionId });
+        loadedDatabasesCache.set(connectionId, databases || []);
+        const match = (databases || []).find(d => d.name === dbName);
+        tableList.innerHTML = '';
+        if (!match) {
+          tableList.innerHTML = '<div class="tree-loading-row">该数据库已不存在</div>';
+        } else if (!match.tables || match.tables.length === 0) {
+          tableList.innerHTML = '<div class="tree-loading-row">暂无表</div>';
+        } else {
+          match.tables.forEach(t => appendTableItem(tableList, connectionId, dbName, t));
+        }
+      }
+      showDbToast('已刷新');
+    } catch (err) {
+      tableList.innerHTML = '<div class="tree-error-row">刷新失败: ' + escapeHtml(String(err)) + '</div>';
+      showDbToast('刷新失败：' + String(err));
+    }
+  });
+
+  const closeMenu = function() { menu.remove(); document.removeEventListener('click', closeMenu); };
+  setTimeout(() => document.addEventListener('click', closeMenu), 100);
+}
+
 function showConnectionContextMenu(e, conn) {
   const existingMenu = document.querySelector('.connection-context-menu');
   if (existingMenu) {
@@ -1373,6 +1463,15 @@ function showConnectionContextMenu(e, conn) {
   }
   
   menuItems += `
+    <div class="menu-item" data-action="refresh-databases" title="重新拉取数据库 / 表列表（探活只做心跳，新建的表要靠这里刷出来）">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <polyline points="1 4 1 10 7 10"></polyline>
+        <polyline points="23 20 23 14 17 14"></polyline>
+        <path d="M3.51 15a9 9 0 0 0 14.85 3.36L23 14"></path>
+        <path d="M20.49 9a9 9 0 0 0-14.85-3.36L1 10"></path>
+      </svg>
+      刷新数据库列表
+    </div>
     <div class="menu-item" data-action="reconnect">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
         <polyline points="23 4 23 10 17 10"></polyline>
@@ -1435,6 +1534,27 @@ function showConnectionContextMenu(e, conn) {
       }
     }
     menu.remove();
+  });
+
+  menu.querySelector('[data-action="refresh-databases"]')?.addEventListener('click', async function() {
+    menu.remove();
+    showDbToast('正在刷新数据库列表…');
+    const connectionItem = document.querySelector(`[data-connection-id="${conn.id}"]`);
+    const databaseList = connectionItem ? connectionItem.querySelector('.database-list') : null;
+    loadedDatabasesCache.delete(conn.id);
+    if (!databaseList) return;
+    // 若连接树未展开，展开它好看到新结果
+    if (connectionItem && !connectionItem.classList.contains('expanded')) {
+      connectionItem.classList.add('expanded');
+      expandedConnectionIds.add(conn.id);
+    }
+    databaseList.innerHTML = '<div class="tree-loading-row"><span class="db-spinner db-spinner--sm"></span> 正在刷新数据库列表...</div>';
+    try {
+      await loadDatabases(conn.id, databaseList, conn.db_type);
+      showDbToast('已刷新');
+    } catch (err) {
+      showDbToast('刷新失败：' + String(err));
+    }
   });
 
   menu.querySelector('[data-action="reconnect"]')?.addEventListener('click', async function() {

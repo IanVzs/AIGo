@@ -17,6 +17,11 @@ macro_rules! log {
     };
 }
 
+// 用户自由输入 SQL 时，单次查询最多返回 5000 行——防止
+// `SELECT * FROM huge_table` 把桌面 webview 撑爆。
+// 超出时后端早停，前端显示「已截断」提示。
+const QUERY_ROW_CAP: usize = 5000;
+
 /// 向前端 emit 自动重连结果事件（成功或失败）
 ///
 /// 成功时同时把该连接从 scheduler 的 dead 集合移除，
@@ -184,7 +189,10 @@ pub async fn get_databases(
                 tables,
             });
         }
-        
+
+        // 刷新探活路径用的缓存（探活只 SELECT 1，靠这份快照渲染树）。
+        crate::database::probe::cache_databases(&connection_id, database_infos.clone());
+
         Ok(database_infos)
     } else if conn.db_type == "redis" {
         log!("使用 Redis 真实数据");
@@ -201,7 +209,7 @@ pub async fn get_databases(
         );
 
         // 刷新探活路径用的缓存（探活只 PING，靠这份快照渲染树）。
-        crate::database::probe::cache_redis_virtual_dbs(&connection_id, database_infos.clone());
+        crate::database::probe::cache_databases(&connection_id, database_infos.clone());
 
         log!("Redis 虚拟 db 枚举完成: {} 个", database_infos.len());
         Ok(database_infos)
@@ -243,6 +251,10 @@ pub async fn get_databases(
             };
             result.push(DatabaseInfo { name, tables });
         }
+
+        // 刷新探活路径用的缓存（探活只 SELECT 1，靠这份快照渲染树）。
+        crate::database::probe::cache_databases(&connection_id, result.clone());
+
         Ok(result)
     } else {
         Err("不支持的数据库类型".to_string())
@@ -428,6 +440,7 @@ pub async fn get_table_data(
                 data: vec![],
                 total: total_result.unwrap_or(0),
                 total_exact: total_result.is_some(),
+                truncated: None,
             });
         }
 
@@ -477,6 +490,7 @@ pub async fn get_table_data(
             data: result,
             total: total_value,
             total_exact,
+            truncated: None,
         })
     } else if conn.db_type == "redis" {
         Ok(TableDataResponse {
@@ -484,6 +498,7 @@ pub async fn get_table_data(
             data: vec![],
             total: 0,
             total_exact: true,
+            truncated: None,
         })
     } else if conn.db_type == "postgres" || conn.db_type == "postgresql" {
         let mut client = acquire_pg_for_command(&app, &connection_id, &db_name)?;
@@ -515,6 +530,7 @@ pub async fn get_table_data(
             data: data_rows,
             total,
             total_exact,
+            truncated: None,
         })
     } else {
         Err("不支持的数据库类型".to_string())
@@ -587,28 +603,32 @@ pub async fn execute_sql_query(
                 data: vec![serde_json::Value::Object(result)],
                 total: 1,
                 total_exact: true,
+                truncated: None,
             });
         }
-        
-        let rows: Vec<mysql::Row> = conn.query(&sql).map_err(|e| format!("SQL 查询执行失败: {}", e))?;
-        
-        if rows.is_empty() {
-            return Ok(TableDataResponse {
-                table_name: "query_result".to_string(),
-                data: vec![],
-                total: 0,
-                total_exact: true,
-            });
-        }
-        
-        let first_row = &rows[0];
-        let columns = first_row.columns();
-        let column_names: Vec<String> = columns.iter().map(|col| col.name_str().to_string()).collect();
-        
-        let mut result = Vec::new();
-        for row in rows.iter() {
+
+        // 流式拉取 + 5000 行硬上限：用户手写的 `SELECT * FROM huge_table`
+        // 不至于把桌面应用整 OOM；超出时显式告知前端「已截断」。
+        // 注意：mysql crate 单行 buffer，break 后剩余行由 QueryResult drop 处理。
+        let mut qr = conn
+            .query_iter(&sql)
+            .map_err(|e| format!("SQL 查询执行失败: {}", e))?;
+        let column_names: Vec<String> = qr
+            .columns()
+            .as_ref()
+            .iter()
+            .map(|c| c.name_str().to_string())
+            .collect();
+
+        let mut result: Vec<serde_json::Value> = Vec::new();
+        let mut truncated = false;
+        for (i, row_res) in qr.by_ref().enumerate() {
+            if i >= QUERY_ROW_CAP {
+                truncated = true;
+                break;
+            }
+            let row = row_res.map_err(|e| format!("读取行失败: {}", e))?;
             let mut map = serde_json::Map::new();
-            
             for (col_idx, column_name) in column_names.iter().enumerate() {
                 let value = match row.get_opt::<mysql::Value, _>(col_idx) {
                     Some(Ok(v)) => match v {
@@ -636,13 +656,15 @@ pub async fn execute_sql_query(
             }
             result.push(serde_json::Value::Object(map));
         }
-        
+        drop(qr);
+
         let total = result.len();
         Ok(TableDataResponse {
             table_name: "query_result".to_string(),
             data: result,
             total,
-            total_exact: true,
+            total_exact: !truncated,
+            truncated: Some(truncated),
         })
     } else if conn.db_type == "redis" {
         execute_redis_command(&app, &connection_id, &db_name, &sql)
@@ -780,6 +802,7 @@ pub async fn execute_sql_paged(
             data,
             total: total_opt.unwrap_or(data_len),
             total_exact: total_opt.is_some(),
+            truncated: None,
         })
     } else if conn.db_type == "postgres" || conn.db_type == "postgresql" {
         let mut client = acquire_pg_for_command(&app, &connection_id, &db_name)?;
@@ -807,6 +830,7 @@ pub async fn execute_sql_paged(
             data,
             total: total_opt.unwrap_or(data_len),
             total_exact: total_opt.is_some(),
+            truncated: None,
         })
     } else {
         Err("分页执行仅支持 SQL 数据库（MySQL / PostgreSQL）".to_string())
@@ -917,16 +941,24 @@ fn execute_pg_query(
             data: vec![serde_json::Value::Object(result)],
             total: 1,
             total_exact: true,
+            truncated: None,
         });
     }
 
-    let data = pg_simple_rows_to_json(&msgs);
+    // PG simple_query 一次返回所有 msgs；为防 OOM，结果转换后再做 5000 行截断。
+    // 真要彻底流式，得换 client.query_raw + 早停（后续可再迭代）。
+    let mut data = pg_simple_rows_to_json(&msgs);
+    let truncated = data.len() > QUERY_ROW_CAP;
+    if truncated {
+        data.truncate(QUERY_ROW_CAP);
+    }
     let total = data.len();
     Ok(TableDataResponse {
         table_name: "query_result".to_string(),
         data,
         total,
-        total_exact: true,
+        total_exact: !truncated,
+        truncated: Some(truncated),
     })
 }
 
@@ -1199,6 +1231,7 @@ fn execute_redis_command(
         data,
         total: 1,
         total_exact: true,
+        truncated: None,
     })
 }
 
