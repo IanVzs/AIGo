@@ -1,0 +1,187 @@
+body {
+  margin: 0;
+  font-family: system-ui;
+  background: #0f172a;
+  color: #e5e7eb;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+.chat {
+  flex: 1;
+  padding: 20px;
+  overflow-y: auto;
+}
+
+.msg.user {
+  color: #93c5fd;
+  margin-bottom: 12px;
+}
+
+.msg.ai {
+  color: #f9fafb;
+  white-space: pre-wrap;
+  margin-bottom: 20px;
+}
+
+.msg.ai.error {
+  color: #ef4444;
+  background-color: rgba(239, 68, 68, 0.1);
+  padding: 10px;
+  border-radius: 4px;
+}
+
+.status {
+  font-size: 12px;
+  padding: 8px 12px;
+  margin-top: 10px;
+  border-radius: 4px;
+  text-align: center;
+  background-color: rgba(75, 85, 99, 0.2);
+}
+
+.status.online {
+  color: #10b981;
+  background-color: rgba(16, 185, 129, 0.1);
+}
+
+.status.offline {
+  color: #f59e0b;
+  background-color: rgba(245, 158, 11, 0.1);
+}
+
+.status.error {
+  color: #ef4444;
+  background-color: rgba(239, 68, 68, 0.1);
+}
+
+.status.warning {
+  color: #fbbf24;
+  background-color: rgba(251, 191, 36, 0.1);
+}
+
+.status.restarting {
+  color: #3b82f6;
+  background-color: rgba(59, 130, 246, 0.1);
+}
+
+.input {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  background: #020617;
+}
+
+textarea {
+  flex: 1;
+  resize: none;
+  height: 80px;
+  background: #020617;
+  color: white;
+  border: 1px solid #334155;
+  padding: 10px;
+  border-radius: 4px;
+}
+
+.input-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+}
+
+button {
+  background: #2563eb;
+  color: white;
+  border: none;
+  padding: 10px 20px;
+  cursor: pointer;
+  border-radius: 4px;
+  font-size: 14px;
+  transition: background-color 0.2s;
+}
+
+button:hover {
+  background: #1d4ed8;
+}
+
+button:disabled {
+  background: #4b5563;
+  cursor: not-allowed;
+}
+
+#restart-btn {
+  background: #6b7280;
+}
+
+#restart-btn:hover {
+  background: #4b5563;
+}
+
+/* 可折叠处理环节区域样式 */
+.processing-section {
+  margin: 10px 0;
+  border: 1px solid rgba(75, 85, 99, 0.5);
+  border-radius: 4px;
+  background-color: rgba(15, 23, 42, 0.5);
+}
+
+.processing-header {
+  display: flex;
+  align-items: center;
+  padding: 8px 12px;
+  cursor: pointer;
+  background-color: rgba(30, 41, 59, 0.5);
+  border-bottom: 1px solid rgba(75, 85, 99, 0.5);
+  user-select: none;
+}
+
+.processing-header:hover {
+  background-color: rgba(30, 41, 59, 0.7);
+}
+
+.processing-toggle {
+  margin-right: 8px;
+  font-size: 12px;
+  color: #64748b;
+  transition: transform 0.2s;
+}
+
+.processing-toggle.collapsed {
+  transform: rotate(-90deg);
+}
+
+.processing-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: #94a3b8;
+}
+
+.processing-content {
+  padding: 12px;
+  font-size: 13px;
+  color: #94a3b8;
+  white-space: pre-wrap;
+  background-color: rgba(15, 23, 42, 0.8);
+  border-radius: 0 0 4px 4px;
+  overflow-x: auto;
+}
+
+/* 处理环节项样式 */
+.processing-item {
+  margin: 4px 0;
+  padding: 4px 8px;
+  background-color: rgba(30, 41, 59, 0.3);
+  border-radius: 2px;
+  font-family: monospace;
+}
+
+/* 正常AI回复内容样式 */
+.ai-content {
+  margin: 10px 0;
+  white-space: pre-wrap;
+}

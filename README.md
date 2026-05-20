@@ -1,0 +1,388 @@
+<div align="center">
+
+# aigo
+
+**把开发者日常 80% 的高频小工具，打成一个 ~10 MB 的桌面应用。**
+
+[![Tauri](https://img.shields.io/badge/Tauri-2.x-24C8DB?logo=tauri&logoColor=white)](https://tauri.app/)
+[![Rust](https://img.shields.io/badge/Rust-stable-CE412B?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#-下载与安装)
+[![License](https://img.shields.io/badge/license-TBD-blue)](#-许可证)
+
+聊 AI · 管 MySQL/PostgreSQL/Redis · 写 SQL · 一堆开发者小工具  
+**原生 Rust 内核 · 零外部后端依赖 · 离线可用 · 启动 ~1 秒**
+
+</div>
+
+---
+
+## 项目定位
+
+aigo 不是又一个 Electron 套壳的工具站。
+
+它用 **Tauri 2** 跑系统 WebView 渲染前端，**所有重活全部由 Rust 处理**——数据库连接池、HTTP 请求、AI 调用、连接探活、文件管理……前端只负责画 UI。
+
+最终产物：
+
+- **Linux 上 `.rpm` / `.deb` 大约 10 MB**（同等功能的 Electron 应用通常 200 MB+）
+- 启动到可交互**约 1 秒**
+- 完全离线可用，**不依赖任何 Python / Node 后台进程**
+- 一切配置文件存在你自己指定的目录里，**支持一键迁移**
+
+---
+
+## 亮点速览
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### AI 助手 · 真正能用的那种
+
+不只是塞个 ChatGPT 入口。aigo 内置完整的 **LLM 调用层**：
+
+- **OpenAI 兼容协议**，可对接 DeepSeek / 火山 / Kimi / OpenAI / Claude 兼容网关
+- **多模型主备链**——主挂自动切备用 #1 → #2 → ……
+- **健康度感知**：滑动窗口失败计数，连续失败的模型自动冷却降级
+- **用量统计**：每个 profile 看 calls / 成功率 / tokens / 平均耗时 / 最近调用
+- **连通性测试**：每张卡片一键发 ping 测延迟
+- **API Key 自动脱敏**
+
+</td>
+<td width="50%" valign="top">
+
+### 数据库管理 · MySQL / PostgreSQL / Redis
+
+不是简单的命令行包装，是带 GUI 的客户端：
+
+- **三库统一连接管理**，独立的连接池 + 自动重连
+- **后台探活调度器**周期 ping，前端实时显示在线/离线状态
+- **CodeMirror SQL 编辑器** + 历史记录 + 收藏置顶
+- **GUI 查询构建器**——chip 风格的字段/WHERE/ORDER/LIMIT，不会写 SQL 也能查
+- **AI 自然语言生成 SQL**：把当前表结构喂给模型，回车直出
+- **数据浏览**：分页、字段说明配置、详情编辑（带主键检测）
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 工具集 · 17 个高频小工具
+
+```
+编解码     URL · JSON · MD5
+时间日期   时间戳 ⇄ 各种格式
+标识符     UUID · 二维码（生成+扫描）
+            短链接 · 路径参数解析
+测试数据   身份证 · 中文姓名 · 密码生成
+            头像生成器
+网络调试   API 测试 · HTTP Header
+            域名解析 · IP 查询
+图像处理   图像压缩
+```
+
+每个工具是独立的 `src/js/tools/*.js`，  
+注册到 `tools-registry.js` 即可——**自己加新工具几行代码就行**。
+
+</td>
+<td valign="top">
+
+### 体验细节
+
+- **浅色 / 深色主题**，可跟随系统
+- **自绘 24 px 极简标题栏**，跨平台统一观感
+- **UI 字体 / 等宽字体可分别配置**，自动探测系统已装字体
+- **配置存储目录可迁移**——切换目录时所有数据（SQL 历史、字段配置、数据库连接、AI 模型与指标日志）一键搬家
+- **DevTools 默认关闭**，需要时在设置里开启
+- **跨平台**：Linux / macOS / Windows 三端通用代码路径
+
+</td>
+</tr>
+</table>
+
+---
+
+## 截图
+
+> 截图待补。建议放置：
+>
+> - 主页 / 工具集页（深色主题）
+> - 数据库浏览 + SQL 编辑器
+> - 设置页 → AI 模型卡片
+> - AI 聊天页
+
+---
+
+## 下载与安装
+
+### 从源码运行 / 打包
+
+#### 1. 装系统依赖
+
+参考 [Tauri 2 前置](https://v2.tauri.app/start/prerequisites/)，下面是抄作业版：
+
+<details>
+<summary><b>Linux</b></summary>
+
+**Fedora / RHEL**
+
+```bash
+sudo dnf install webkit2gtk4.1-devel openssl-devel gtk3-devel \
+  libappindicator-gtk3-devel librsvg2-devel gcc gcc-c++ curl wget file
+```
+
+**Debian / Ubuntu**
+
+```bash
+sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file \
+  libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+```
+
+**Arch**
+
+```bash
+sudo pacman -S webkit2gtk-4.1 gtk3 libappindicator-gtk3 librsvg base-devel \
+  curl wget file openssl
+```
+
+</details>
+
+<details>
+<summary><b>macOS</b></summary>
+
+```bash
+xcode-select --install
+```
+
+</details>
+
+<details>
+<summary><b>Windows</b></summary>
+
+装 [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) 并选择 "C++ 桌面开发" 工作负载。WebView2 一般系统自带；老系统去微软网站补一个。
+
+</details>
+
+#### 2. 装 Node.js（用任意主流版本管理器装 18+ 都行）
+
+#### 3. 装 Rust（stable）
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+#### 4. 跑起来
+
+```bash
+git clone <你的仓库地址>
+cd aigo
+npm install
+make run      # 首次启动会自动复制配置模板 + 生成图标
+```
+
+---
+
+### 打 release 安装包
+
+```bash
+make build
+```
+
+产物在 `src-tauri/target/release/bundle/`，**默认在 Linux 上吐 `.deb` 和 `.rpm`**。
+
+想要其它格式，去 `src-tauri/tauri.conf.json.template` 改 `bundle.targets`，可选：
+
+| 平台 | 可选 target |
+|------|-------------|
+| Linux | `deb`, `rpm`, `appimage` |
+| Windows | `msi`, `nsis` |
+| macOS | `app`, `dmg` |
+
+> **注意**：macOS / Windows 安装包只能在对应系统上编。aigo 当前未提供 CI 自动构建，要打跨平台得在对应机器或 CI 上跑。
+
+---
+
+### 一键装到本机（Linux）
+
+```bash
+make install   # build 完自动 dnf install / apt install
+```
+
+---
+
+## 快速上手
+
+### 配置 AI
+
+aigo 的 AI 能力（聊天、SQL 生成）都需要先配模型：
+
+1. 启动应用 → 点底部「设置」
+2. 找到 **AI 模型** 卡片 → 点「+ 新增模型」
+3. 填写：
+   - **名称**：自取（如 `DeepSeek V3`）
+   - **模型 ID**：服务方约定的模型名（如 `deepseek-chat`）
+   - **Base URL**：API 端点（如 `https://api.deepseek.com/v1`）
+   - **API Key**：你自己的 key
+4. 创建后点「设为主模型」
+5. （可选）再加一个备用模型 → 勾「加入备用」，构建主备链
+
+### 连接数据库
+
+1. 点底部「数据库」 → 上方「+」按钮
+2. 选数据库类型（MySQL / PostgreSQL / Redis）
+3. 填写连接 URL：
+   - MySQL：`mysql://user:pass@host:3306/dbname`
+   - PostgreSQL：`postgres://user:pass@host:5432/dbname`
+   - Redis：`redis://host:6379`
+4. 保存后双击连接 → 选 database → 选表，开始浏览
+
+### 用 AI 写 SQL
+
+1. 打开任意一张表
+2. 在 SQL 编辑器**上方**的 AI 自然语言输入框里写需求  
+   （例：「按 created_at 倒序取最近 10 条」）
+3. 按 **Enter**，AI 会结合当前表名 + 字段 + 类型 + 约束生成 SQL，自动填入编辑器
+4. 检查无误后点「执行」
+
+---
+
+## 架构概览
+
+```
+┌────────────────────────────────────────────────────────┐
+│  WebView (Tauri 2)                                     │
+│  src/*.html + src/js/*  — 纯静态前端，无构建步骤        │
+└────────────────────────────────────────────────────────┘
+                          │  invoke()
+                          ▼
+┌────────────────────────────────────────────────────────┐
+│  Tauri Commands  (src-tauri/src/commands/)             │
+│  ai · connection · database · history · http · probe   │
+└────────────────────────────────────────────────────────┘
+            │                              │
+            ▼                              ▼
+┌────────────────────────┐   ┌──────────────────────────┐
+│  AI Layer              │   │  Database Layer          │
+│  ai.rs   主备链 + 健康  │   │  database/  连接池        │
+│  ai_metrics.rs 指标采集 │   │  probe_scheduler  探活   │
+└────────────────────────┘   └──────────────────────────┘
+```
+
+- **前端**：纯静态 HTML/CSS/JS，没有 Vite/Webpack 之类的构建链——改完即生效
+- **Rust 后端**：所有 Tauri commands 在 `src-tauri/src/commands/` 下分模块
+- **AI 调用层**：`ai.rs` 负责主备切换 + 健康度跟踪；`ai_metrics.rs` 内存聚合 + JSONL 异步落盘
+- **数据库层**：MySQL/PostgreSQL/Redis 各自的连接池 + 自动重连，探活调度器在后台周期 ping
+
+更详细的 Rust 模块说明见 [`src-tauri/src/README.md`](src-tauri/src/README.md)。
+
+---
+
+## 自定义品牌（克隆后改名）
+
+aigo 的所有"品牌字段"集中在两个文件，改它们就行：
+
+### `src-tauri/Cargo.toml`
+
+| 字段 | 影响 |
+|------|------|
+| `name` | 二进制文件名、`.desktop` 的 `Exec=` / `Icon=` / `StartupWMClass=` |
+| `description` | `.desktop` 的 `Comment=` |
+| `authors` | 包元数据里的作者 |
+
+### `src-tauri/tauri.conf.json.template`
+
+| 字段 | 影响 |
+|------|------|
+| `productName` | 窗口标题、`.desktop` 的 `Name=` |
+| `identifier` | 应用唯一 ID，影响系统数据目录 |
+| `app.windows[0].title` | 窗口标题 |
+| `bundle.targets` | 打哪些安装包 |
+
+改完之后：
+
+```bash
+cd src-tauri && cargo generate-lockfile && cd ..  # 同步 Cargo.lock
+npm run icons                                      # 重新生成图标
+make build                                         # 出新包
+```
+
+### 版本号管理
+
+```bash
+make show-version              # 看当前版本
+make set-version VERSION=1.2.3 # 一键同步到 Cargo.toml / package.json / tauri.conf.json / Cargo.lock / 设置页"关于"
+```
+
+`set-version` 会自动 `git commit` 版本变更，提交信息格式：`chore: bump version to X.Y.Z`。
+
+---
+
+## 配置文件存哪儿？
+
+aigo 不会污染应用安装目录，所有配置都放在 **用户数据目录** 下：
+
+| 平台 | 默认路径 |
+|------|----------|
+| Linux | `~/.local/share/ai-go/` |
+| macOS | `~/Library/Application Support/ai-go/` |
+| Windows | `%LOCALAPPDATA%\ai-go\` |
+
+里面的文件：
+
+| 文件 | 内容 |
+|------|------|
+| `db_connections.json` | 已保存的数据库连接 |
+| `llm_profiles.json` | AI 模型 profile + 主备链配置 |
+| `llm_metrics.jsonl` | AI 调用指标日志（JSONL 流式） |
+| `fields_*.json` | 各表字段说明配置 |
+| 其它 `.json` | SQL 历史记录、各工具的状态 |
+
+**这个目录可以在设置里改**——改完支持"迁移"（把所有 json/jsonl 搬到新目录）或"不迁移"（新目录从空开始）。
+
+---
+
+## 应用图标
+
+为减少仓库二进制图片体积，**Git 只跟踪一张 1024×1024 的源图**：`src/assets/app-icon-1024.png`。
+
+其它图标全部本地生成、不入库：
+
+| 生成物 | 用途 |
+|--------|------|
+| `src/assets/app-icon.png` | 标题栏、favicon |
+| `src-tauri/icons/*` | Tauri 打包（`.png` / `.ico` / `.icns`） |
+
+换 logo：替换 `app-icon-1024.png` → `npm run icons` → 验证 `npm run tauri build`。
+
+---
+
+## 开发者文档
+
+- [`src-tauri/src/README.md`](src-tauri/src/README.md) — Rust 模块详细说明
+- [`.cursor/rules/git-commit-messages.mdc`](.cursor/rules/git-commit-messages.mdc) — 提交信息规范
+
+---
+
+## 贡献
+
+欢迎 issue / PR。提交前请确保：
+
+- 提交信息走 `type(scope): summary` 格式（参考 git log）
+- Rust 部分 `cargo check` 通过
+- 不在提交信息里写 AI 工具署名（仓库维护者才是作者）
+
+---
+
+## 致谢
+
+- [Tauri](https://tauri.app/) — 高效轻量的桌面应用框架
+- [CodeMirror](https://codemirror.net/) — 浏览器内 SQL 编辑器
+- [r2d2](https://github.com/sfackler/r2d2) / [mysql](https://github.com/blackbeam/rust-mysql-simple) / [redis-rs](https://github.com/redis-rs/redis-rs) — Rust 数据库生态
+
+---
+
+## 许可证
+
+待定。
+
+签名发布的 RPM 包对应公钥见 [`packaging/RPM-GPG-KEY-aigo-IanVzs.asc`](packaging/RPM-GPG-KEY-aigo-IanVzs.asc) ([说明](packaging/README.md))。

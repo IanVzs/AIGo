@@ -1,0 +1,49 @@
+# Set default behavior to automatically normalize line endings
+* text=auto eol=lf
+
+# Explicitly declare text files that should always use LF
+*.txt text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.js text eol=lf
+*.ts text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.py text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.ini text eol=lf
+*.xml text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.sh text eol=lf
+
+# Binary files that should not be modified
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.icns binary
+*.svg binary
+*.pdf binary
+*.exe binary
+*.dll binary
+*.lib binary
+*.so binary
+*.dylib binary
+*.bin binary
+*.zip binary
+*.tar.gz binary
+*.7z binary
+*.rar binary
+
+# Rust specific
+Cargo.lock text eol=lf
+
+# Node.js specific
+package.json text eol=lf
+package-lock.json text eol=lf
+
+# Tauri specific
+tauri.conf.json text eol=lf

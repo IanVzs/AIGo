@@ -1,0 +1,154 @@
+/**
+ * 工具页弹窗：统一布局、防滚动穿透、适配 iframe 内小视口
+ */
+
+/* ===== 遮罩 ===== */
+#modalOverlay.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  box-sizing: border-box;
+  background: rgba(15, 23, 42, 0.45);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  opacity: 0;
+  transition: opacity 0.2s ease;
+  overscroll-behavior: none;
+}
+[data-theme='dark'] #modalOverlay.modal-overlay {
+  background: rgba(0, 0, 0, 0.55);
+}
+#modalOverlay.modal-overlay.active {
+  display: flex;
+  opacity: 1;
+}
+
+/* ===== 容器（列：标题 + 内容） ===== */
+#modalOverlay .modal-container {
+  display: flex;
+  flex-direction: column;
+  width: min(98vw, 960px);
+  max-width: 100%;
+  height: min(94vh, 900px);
+  min-height: 160px;
+  margin: auto;
+  background: var(--bg-secondary);
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid var(--border-color);
+  box-shadow: var(--shadow-lg);
+  transform: translateY(6px) scale(0.99);
+  transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+}
+#modalOverlay .modal-container.modal-container--wide {
+  width: min(99vw, 1200px);
+  height: min(96vh, 940px);
+}
+#modalOverlay.modal-overlay.active .modal-container {
+  transform: translateY(0) scale(1);
+}
+
+/* ===== 标题栏（紧凑） ===== */
+#modalOverlay .modal-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px 7px 16px;
+  min-height: 38px;
+  box-sizing: border-box;
+  border-bottom: 1px solid var(--border-color);
+  background: linear-gradient(180deg, var(--bg-tertiary) 0%, var(--bg-secondary) 100%);
+}
+#modalOverlay .modal-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.2;
+  flex: 1;
+  min-width: 0;
+}
+#modalOverlay .modal-close {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 17px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.15s, color 0.15s;
+}
+#modalOverlay .modal-close:hover {
+  background: var(--accent-primary);
+  color: var(--text-light);
+}
+#modalOverlay .modal-close:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+/* ===== 内容区 =====
+ * 默认：overflow-y auto，适合普通工具（时间戳、JSON 等）
+ * 撑满模式（api-test）：overflow hidden，flex 高度链一路向下传递
+ */
+#modalContent.modal-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--accent-primary) var(--bg-tertiary);
+}
+#modalContent.modal-content::-webkit-scrollbar { width: 7px; }
+#modalContent.modal-content::-webkit-scrollbar-track { background: var(--bg-tertiary); border-radius: 4px; }
+#modalContent.modal-content::-webkit-scrollbar-thumb { background: var(--accent-primary); border-radius: 4px; }
+
+/* 撑满模式：关掉滚动，让 flex 高度传下去 */
+#modalContent.modal-content.modal-content--fill {
+  overflow: hidden;
+}
+
+/* ===== tool-shell：通用包裹层 ===== */
+.tool-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  padding: 12px 16px 16px;
+  box-sizing: border-box;
+}
+#modalOverlay .modal-container.modal-container--wide .tool-shell {
+  padding: 6px 8px 8px;
+}
+
+.tool-shell > .api-test-container {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+@media (max-width: 560px) {
+  #modalOverlay .modal-container {
+    width: 100%;
+    height: min(96vh, 100%);
+    border-radius: 14px 14px 0 0;
+  }
+  .tool-shell { padding: 10px 12px 14px; }
+}

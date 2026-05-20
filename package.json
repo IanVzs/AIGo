@@ -1,0 +1,18 @@
+{
+  "name": "tauri-app",
+  "private": true,
+  "version": "1.5.0",
+  "type": "module",
+  "scripts": {
+    "tauri": "tauri",
+    "icons": "node scripts/generate-icons.mjs",
+    "icons:ensure": "node scripts/ensure-icons-if-needed.mjs"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "sharp": "^0.34.1"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.10.1"
+  }
+}

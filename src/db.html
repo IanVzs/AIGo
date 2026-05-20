@@ -1,0 +1,2050 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>数据库管理</title>
+    <link rel="icon" href="assets/app-icon.png" type="image/png" />
+    <link rel="stylesheet" href="shared.css">
+    <!-- CodeMirror CSS -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/codemirror@5.65.12/lib/codemirror.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/codemirror@5.65.12/theme/dracula.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/codemirror@5.65.12/theme/material.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/codemirror@5.65.12/addon/hint/show-hint.css">
+    <style>
+      /* 主容器 */
+      .db-container {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+      }
+      
+      /* 主体内容 */
+      .db-content {
+        display: flex;
+        flex: 1;
+        overflow: hidden;
+      }
+      
+      /* 左侧连接树 */
+      .connection-panel {
+        width: 180px;
+        min-width: 100px;
+        max-width: 500px;
+        background-color: var(--bg-secondary);
+        border-right: 1px solid var(--border-color);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        transition: background-color 0.3s ease;
+      }
+      
+      /* 面板头部操作按钮 */
+      .panel-actions {
+        display: flex;
+        gap: 4px;
+      }
+      
+      /* 图标按钮 */
+      .btn-icon {
+        padding: 4px;
+        background: transparent;
+        border: none;
+        cursor: pointer;
+        border-radius: 3px;
+        color: var(--text-secondary);
+        transition: background-color 0.2s ease, color 0.2s ease;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      
+      .btn-icon:hover {
+        background-color: var(--bg-hover);
+        color: var(--text-primary);
+      }
+      
+      /* ====== SQL 查询区（紧凑布局） ====== */
+      /* 整体容器：顶部 AI / GUI 工具条 / 条件行 / SQL 编辑器，纵向贴紧 */
+      .sql-query-container {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px 12px;
+        background-color: var(--bg-secondary);
+        border-bottom: 1px solid var(--border-color);
+      }
+      
+      /* AI + SQL 编辑器视觉一体：外层 border 包两个子输入，中间分隔线 */
+      .unified-input-group {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: stretch;
+        border: 1px solid var(--border-color);
+        border-radius: 4px;
+        background-color: var(--bg-primary);
+        overflow: hidden;
+        transition: border-color 0.2s, box-shadow 0.2s;
+      }
+      .unified-input-group:focus-within {
+        border-color: var(--accent-primary);
+        box-shadow: 0 0 0 2px rgba(var(--accent-primary-rgb), 0.1);
+      }
+      .ai-nl-input {
+        flex: 0 0 25%;
+        min-width: 0;
+        padding: 0 8px;
+        font-size: 12px;
+        color: var(--text-primary);
+        background-color: transparent;
+        border: none;
+        border-right: 1px solid var(--border-color);
+        border-radius: 0;
+        outline: none;
+      }
+      .ai-nl-input::placeholder {
+        color: var(--text-tertiary);
+        font-style: italic;
+      }
+      /* AI 生成中的视觉反馈：输入框左侧追加旋转 spinner */
+      .unified-input-group.ai-busy {
+        position: relative;
+      }
+      .unified-input-group.ai-busy .ai-nl-input {
+        padding-left: 28px;
+        background-image: linear-gradient(
+          90deg,
+          rgba(var(--accent-primary-rgb, 99, 102, 241), 0.0) 0%,
+          rgba(var(--accent-primary-rgb, 99, 102, 241), 0.08) 50%,
+          rgba(var(--accent-primary-rgb, 99, 102, 241), 0.0) 100%
+        );
+        background-size: 240px 100%;
+        background-repeat: no-repeat;
+        background-position: -240px 0;
+        animation: aiBusyShimmer 1.4s linear infinite;
+        font-style: italic;
+        color: var(--text-secondary);
+      }
+      .unified-input-group.ai-busy::before {
+        content: '';
+        position: absolute;
+        left: 9px;
+        top: 50%;
+        width: 12px;
+        height: 12px;
+        margin-top: -6px;
+        border-radius: 50%;
+        border: 2px solid var(--border-color);
+        border-top-color: var(--accent-primary);
+        animation: aiBusySpin 0.7s linear infinite;
+        z-index: 2;
+        pointer-events: none;
+      }
+      @keyframes aiBusySpin {
+        to { transform: rotate(360deg); }
+      }
+      @keyframes aiBusyShimmer {
+        from { background-position: -240px 0; }
+        to { background-position: 100% 0; }
+      }
+      /* unified group 内的 SQL 包装器和 CodeMirror 去掉自身边框，融入 group */
+      .unified-input-group .sql-input-wrapper {
+        flex: 1 1 auto;
+        min-width: 0;
+      }
+      .unified-input-group .sql-input-wrapper .CodeMirror {
+        border: none !important;
+        border-radius: 0 !important;
+      }
+      .unified-input-group .sql-input-wrapper .CodeMirror,
+      .unified-input-group .sql-input-wrapper .CodeMirror-scroll {
+        background-color: transparent;
+      }
+      
+      /* GUI 工具条：字段 chip / +WHERE / +ORDER / spacer / LIMIT */
+      .gui-toolbar {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .gui-toolbar-spacer { flex: 1; }
+      
+      /* chip 按钮（紧凑） */
+      .gui-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        height: 24px;
+        padding: 0 8px;
+        font-size: 11px;
+        color: var(--text-secondary);
+        background-color: var(--bg-primary);
+        border: 1px solid var(--border-color);
+        border-radius: 12px;
+        cursor: pointer;
+        white-space: nowrap;
+        max-width: 240px;
+        overflow: hidden;
+      }
+      .gui-chip span {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 200px;
+      }
+      .gui-chip:hover { color: var(--text-primary); border-color: var(--accent-primary); }
+      
+      /* 内联 LIMIT 标签 + 输入框 */
+      .gui-inline-field {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        font-size: 11px;
+        color: var(--text-secondary);
+      }
+      .gui-limit-input {
+        width: 76px;
+        height: 24px;
+        padding: 0 6px;
+        font-size: 12px;
+        color: var(--text-primary);
+        background-color: var(--bg-primary);
+        border: 1px solid var(--border-color);
+        border-radius: 4px;
+      }
+      
+      /* 条件行容器：empty 时彻底不占空间 */
+      .gui-rows-wrap {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .gui-rows-wrap:empty { display: none; }
+      
+      .gui-row {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+      .gui-row select,
+      .gui-row input[type="text"] {
+        height: 24px;
+        padding: 0 6px;
+        font-size: 12px;
+        color: var(--text-primary);
+        background-color: var(--bg-primary);
+        border: 1px solid var(--border-color);
+        border-radius: 4px;
+      }
+      .gui-row input[type="text"] { flex: 1; min-width: 80px; }
+      .gui-row .gui-row-conj { width: 56px; flex: 0 0 56px; }
+      .gui-row .gui-row-col { min-width: 100px; max-width: 200px; }
+      .gui-row .gui-row-op { width: 96px; flex: 0 0 96px; }
+      .gui-row .gui-row-dir { width: 64px; flex: 0 0 64px; }
+      .gui-row .gui-row-del {
+        width: 20px;
+        height: 20px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        background: transparent;
+        border: none;
+        border-radius: 4px;
+        color: var(--text-tertiary);
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .gui-row .gui-row-del:hover { color: #ef4444; background-color: var(--bg-hover); }
+      
+      /* SQL 编辑器 + 执行按钮共享一行 */
+      .sql-exec-row {
+        display: flex;
+        gap: 8px;
+        align-items: stretch;
+      }
+      .sql-input-wrapper {
+        flex: 1;
+        min-width: 0;
+      }
+      .sql-query-input {
+        width: 100%;
+        min-height: 36px;
+        max-height: 100px;
+        overflow-y: auto;
+        resize: none;
+        font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+        font-size: 12px;
+      }
+      .sql-query-input:focus {
+        outline: none;
+        border-color: var(--accent-primary);
+        box-shadow: 0 0 0 2px rgba(var(--accent-primary-rgb), 0.1);
+      }
+      .sql-buttons {
+        display: flex;
+        gap: 6px;
+        flex: 0 0 auto;
+        align-items: flex-start;
+      }
+      
+      /* 字段选择 modal */
+      .gui-fields-modal-body {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        max-height: 360px;
+        overflow-y: auto;
+      }
+      .gui-fields-modal-toolbar {
+        display: flex;
+        gap: 8px;
+        padding-bottom: 8px;
+        border-bottom: 1px solid var(--border-color);
+      }
+      .gui-fields-modal-list {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .gui-fields-modal-list label {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 4px 8px;
+        cursor: pointer;
+        border-radius: 4px;
+        font-size: 13px;
+      }
+      .gui-fields-modal-list label:hover {
+        background-color: var(--bg-hover);
+      }
+      
+      /* 通用 .btn-xs */
+      .btn-xs {
+        padding: 2px 8px;
+        font-size: 11px;
+        height: 22px;
+      }
+      
+      /* 右键菜单样式 */
+      .table-context-menu {
+        font-size: 13px;
+        min-width: 120px;
+      }
+      
+      .menu-item {
+        padding: 8px 16px;
+        cursor: pointer;
+        transition: background-color 0.2s ease;
+        color: var(--text-primary);
+      }
+      
+      .menu-item:hover {
+        background-color: var(--bg-hover);
+      }
+      
+      .menu-divider {
+        height: 1px;
+        background-color: var(--border-color);
+        margin: 4px 0;
+      }
+      
+      /* 标签页关闭按钮样式 */
+      .close-tab {
+        margin-left: 8px;
+        opacity: 0.5;
+        transition: opacity 0.2s ease;
+        padding: 2px;
+        border-radius: 2px;
+      }
+      
+      .close-tab:hover {
+        opacity: 1;
+        background-color: var(--bg-hover);
+      }
+      
+      /* ===== SQL 历史 / 收藏弹窗 ===== */
+      .sql-history-modal {
+        position: fixed;
+        inset: 0;
+        background-color: rgba(0, 0, 0, 0.45);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        z-index: 2000;
+      }
+      .sql-history-content {
+        background-color: var(--bg-primary);
+        border-radius: 10px;
+        box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25);
+        width: 680px;
+        max-width: 92vw;
+        max-height: 80vh;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+      .sql-history-header {
+        padding: 14px 20px;
+        border-bottom: 1px solid var(--border-color);
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .sql-history-header h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text-primary); }
+      .history-context {
+        font-size: 11px; color: var(--text-muted); padding: 2px 8px;
+        background: var(--bg-tertiary); border-radius: 10px;
+      }
+      .sql-history-header .close-history { margin-left: auto; }
+
+      /* 搜索 */
+      .sql-history-search {
+        padding: 10px 20px 6px;
+        position: relative;
+      }
+      .sql-history-search input {
+        width: 100%;
+        padding: 7px 12px 7px 32px;
+        font-size: 12px;
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        background: var(--bg-secondary);
+        color: var(--text-primary);
+      }
+      .sql-history-search input:focus {
+        outline: none;
+        border-color: var(--accent-primary);
+      }
+      .sql-history-search input::placeholder { color: var(--text-muted); }
+      .sql-history-search-icon {
+        position: absolute;
+        left: 30px;
+        top: 50%;
+        transform: translateY(-50%);
+        color: var(--text-muted);
+        pointer-events: none;
+      }
+
+      /* 分栏标签 */
+      .sql-history-tabs {
+        display: flex;
+        padding: 0 20px;
+        gap: 0;
+        border-bottom: 1px solid var(--border-color);
+      }
+      .sql-history-tab {
+        padding: 8px 16px;
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--text-muted);
+        cursor: pointer;
+        border-bottom: 2px solid transparent;
+        background: none;
+        border-top: none; border-left: none; border-right: none;
+      }
+      .sql-history-tab:hover { color: var(--text-primary); }
+      .sql-history-tab.active {
+        color: var(--accent-primary);
+        border-bottom-color: var(--accent-primary);
+      }
+      .sql-history-tab .tab-count {
+        font-size: 10px;
+        color: var(--text-muted);
+        margin-left: 4px;
+      }
+
+      /* 列表 */
+      .sql-history-list {
+        flex: 1;
+        overflow-y: auto;
+        min-height: 80px;
+        max-height: calc(80vh - 160px);
+      }
+      .sql-history-empty {
+        text-align: center;
+        padding: 32px 20px;
+        color: var(--text-muted);
+        font-size: 13px;
+      }
+      .sql-history-item {
+        padding: 10px 20px;
+        border-bottom: 1px solid var(--border-light);
+        cursor: pointer;
+        display: flex;
+        align-items: flex-start;
+        gap: 10px;
+        position: relative;
+      }
+      .sql-history-item:hover { background-color: var(--bg-hover); }
+      .sql-history-item.favorited {
+        border-left: 3px solid var(--accent-primary);
+      }
+
+      .sql-history-body { flex: 1; min-width: 0; }
+      .sql-history-note {
+        font-size: 12px;
+        color: var(--accent-primary);
+        font-weight: 500;
+        margin-bottom: 3px;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+      .sql-history-note svg { flex-shrink: 0; }
+      .sql-history-text {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        line-height: 1.4;
+        color: var(--text-primary);
+        word-break: break-all;
+        max-height: 40px;
+        overflow: hidden;
+        transition: max-height 0.25s ease;
+      }
+      .sql-history-item.expanded .sql-history-text {
+        max-height: 300px;
+        overflow-y: auto;
+      }
+      .sql-history-time {
+        font-size: 10px;
+        color: var(--text-muted);
+        margin-top: 3px;
+      }
+
+      .sql-history-actions {
+        display: flex;
+        gap: 2px;
+        align-items: center;
+        flex-shrink: 0;
+      }
+      .sql-history-item .fav-history,
+      .sql-history-item .note-history,
+      .sql-history-item .delete-history {
+        opacity: 0;
+        padding: 4px;
+        border-radius: 3px;
+        color: var(--text-muted);
+      }
+      .sql-history-item:hover .fav-history,
+      .sql-history-item:hover .note-history,
+      .sql-history-item:hover .delete-history { opacity: 0.7; }
+      .sql-history-item .fav-history:hover,
+      .sql-history-item .note-history:hover { opacity: 1; color: var(--accent-primary); background: var(--bg-tertiary); }
+      .sql-history-item .delete-history:hover { opacity: 1; color: var(--error-color); background: var(--error-bg); }
+      .sql-history-item .fav-history.active { opacity: 1; color: var(--accent-primary); }
+
+      /* (tooltip removed — expand-in-place via .expanded on .sql-history-item) */
+
+      /* 备注编辑 inline */
+      .note-edit-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 20px 10px;
+        background: var(--bg-tertiary);
+        border-bottom: 1px solid var(--border-color);
+      }
+      .note-edit-row input {
+        flex: 1;
+        padding: 5px 8px;
+        font-size: 12px;
+        border: 1px solid var(--border-color);
+        border-radius: 4px;
+        background: var(--bg-secondary);
+        color: var(--text-primary);
+      }
+      .note-edit-row input:focus { outline: none; border-color: var(--accent-primary); }
+      .note-edit-row button {
+        padding: 4px 10px;
+        font-size: 11px;
+        border: none;
+        border-radius: 4px;
+        cursor: pointer;
+      }
+      .note-edit-save { background: var(--accent-primary); color: white; }
+      .note-edit-cancel { background: var(--bg-secondary); color: var(--text-secondary); border: 1px solid var(--border-color) !important; }
+      
+      /* CodeMirror 样式 - 让它看起来像输入框 */
+      .CodeMirror {
+        height: auto !important;
+        min-height: 36px;
+        max-height: none !important;
+        overflow-y: hidden !important;
+        overflow-x: hidden !important;
+        border: 1px solid var(--border-color) !important;
+        border-radius: 4px !important;
+        background-color: var(--bg-primary) !important;
+        font-size: 13px !important;
+        line-height: 1.5 !important;
+        padding: 8px 12px !important;
+        margin: 0 !important;
+        transition: border-color 0.2s ease, box-shadow 0.2s ease;
+        width: 100% !important;
+      }
+      
+      .CodeMirror-lines {
+        padding: 0 !important;
+      }
+      
+      .CodeMirror-line {
+        padding: 0 !important;
+        margin: 0 !important;
+      }
+      
+      .CodeMirror-cursor {
+        border-left: 2px solid var(--text-primary) !important;
+      }
+      
+      .CodeMirror-scroll {
+        overflow-y: hidden !important;
+        overflow-x: auto !important;
+      }
+      
+      .CodeMirror-sizer {
+        margin-left: 0 !important;
+      }
+      
+      /* 隐藏行号 */
+      .CodeMirror-linenumber {
+        display: none !important;
+      }
+      
+      .CodeMirror-gutters {
+        display: none !important;
+      }
+      
+      /* CodeMirror 主题样式 */
+      .CodeMirror.cm-s-material {
+        background-color: var(--bg-primary);
+        color: var(--text-primary);
+      }
+      
+      .CodeMirror.cm-s-material .CodeMirror-lines {
+        padding: 0;
+      }
+      
+      .CodeMirror.cm-s-material .CodeMirror-cursor {
+        border-left: 2px solid var(--text-primary);
+      }
+      
+      .CodeMirror.cm-s-material .cm-keyword {
+        color: #0000ff;
+        font-weight: 600;
+      }
+      
+      .CodeMirror.cm-s-material .cm-string {
+        color: #800000;
+      }
+      
+      .CodeMirror.cm-s-material .cm-number {
+        color: #000000;
+      }
+      
+      .CodeMirror.cm-s-material .cm-comment {
+        color: #008000;
+        font-style: italic;
+      }
+      
+      .CodeMirror.cm-s-material .cm-bracket {
+        color: #000000;
+      }
+      
+      .CodeMirror.cm-s-material .cm-operator {
+        color: #000000;
+      }
+      
+      .CodeMirror.cm-s-material .cm-function {
+        color: #000000;
+      }
+      
+      .CodeMirror.cm-s-material .cm-variable {
+        color: var(--text-primary);
+      }
+      
+      .CodeMirror.cm-s-material .cm-def {
+        color: var(--text-primary);
+      }
+      
+      /* 黑暗模式下的 CodeMirror 样式 */
+      body[data-theme="dark"] .CodeMirror.cm-s-dracula {
+        background-color: var(--bg-primary) !important;
+        color: var(--text-primary) !important;
+      }
+      
+      body[data-theme="dark"] .CodeMirror.cm-s-dracula .CodeMirror-lines {
+        padding: 0 !important;
+      }
+      
+      body[data-theme="dark"] .CodeMirror.cm-s-dracula .CodeMirror-cursor {
+        border-left: 2px solid var(--text-primary) !important;
+      }
+      
+      body[data-theme="dark"] .CodeMirror.cm-s-dracula .cm-keyword {
+        color: #569cd6 !important;
+        font-weight: 600 !important;
+      }
+      
+      body[data-theme="dark"] .CodeMirror.cm-s-dracula .cm-string {
+        color: #ce9178 !important;
+      }
+      
+      body[data-theme="dark"] .CodeMirror.cm-s-dracula .cm-number {
+        color: #b5cea8 !important;
+      }
+      
+      body[data-theme="dark"] .CodeMirror.cm-s-dracula .cm-comment {
+        color: #6a9955 !important;
+        font-style: italic !important;
+      }
+      
+      body[data-theme="dark"] .CodeMirror.cm-s-dracula .cm-bracket {
+        color: #ffd700 !important;
+      }
+      
+      body[data-theme="dark"] .CodeMirror.cm-s-dracula .cm-operator {
+        color: #d4d4d4 !important;
+      }
+      
+      body[data-theme="dark"] .CodeMirror.cm-s-dracula .cm-function {
+        color: #dcdcaa !important;
+      }
+      
+      body[data-theme="dark"] .CodeMirror.cm-s-dracula .cm-variable {
+        color: var(--text-primary) !important;
+      }
+      
+      body[data-theme="dark"] .CodeMirror.cm-s-dracula .cm-def {
+        color: var(--text-primary) !important;
+      }
+      
+      /* 确保所有文本在暗色主题下可见 */
+      body[data-theme="dark"] .CodeMirror {
+        color: var(--text-primary) !important;
+      }
+      
+      body[data-theme="dark"] .CodeMirror * {
+        color: inherit !important;
+      }
+      
+      /* 小按钮 */
+      .btn-sm {
+        padding: 6px 12px;
+        font-size: 12px;
+        white-space: nowrap;
+      }
+      
+      /* (legacy history CSS block removed — unified above) */
+      
+      /* 字段编辑弹窗样式 */
+      .fields-modal {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        background-color: rgba(0, 0, 0, 0.5);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        z-index: 2000;
+      }
+      
+      .fields-content {
+        background-color: var(--bg-primary);
+        border-radius: 8px;
+        box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+        width: 500px;
+        max-width: 90vw;
+        max-height: 80vh;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+      
+      .fields-header {
+        padding: 16px 20px;
+        border-bottom: 1px solid var(--border-color);
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+      
+      .fields-header h3 {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 600;
+        color: var(--text-primary);
+      }
+      
+      .fields-context {
+        font-size: 12px;
+        color: var(--text-secondary);
+        margin-left: 8px;
+        padding: 2px 8px;
+        background-color: var(--bg-tertiary);
+        border-radius: 10px;
+      }
+      
+      .fields-body {
+        flex: 1;
+        overflow-y: auto;
+        padding: 0;
+      }
+      
+      .fields-description {
+        padding: 12px 20px;
+        border-bottom: 1px solid var(--border-color);
+        background-color: var(--bg-tertiary);
+      }
+      
+      .fields-description p {
+        margin: 0;
+        font-size: 12px;
+        color: var(--text-secondary);
+        line-height: 1.4;
+      }
+      
+      .fields-list {
+        padding: 0;
+        max-height: 300px;
+        overflow-y: auto;
+      }
+      
+      .field-item {
+        display: flex;
+        align-items: center;
+        padding: 8px 20px;
+        border-bottom: 1px solid var(--border-color);
+        cursor: move;
+        transition: background-color 0.2s ease;
+        user-select: none;
+      }
+      
+      .field-item:hover {
+        background-color: var(--bg-hover);
+      }
+      
+      .field-item.dragging {
+        background-color: var(--bg-tertiary);
+        opacity: 0.8;
+      }
+      
+      .field-item.drag-over {
+        background-color: var(--bg-tertiary);
+        border-top: 2px solid var(--accent-primary);
+      }
+      
+      .field-checkbox {
+        display: flex;
+        align-items: center;
+        margin-right: 12px;
+        cursor: pointer;
+      }
+      
+      .field-checkbox input[type="checkbox"] {
+        display: none;
+      }
+      
+      .checkmark {
+        width: 16px;
+        height: 16px;
+        border: 1px solid var(--border-color);
+        border-radius: 2px;
+        background-color: var(--bg-primary);
+        position: relative;
+        transition: background-color 0.2s ease, border-color 0.2s ease;
+      }
+      
+      .field-checkbox input[type="checkbox"]:checked + .checkmark {
+        background-color: var(--accent-primary);
+        border-color: var(--accent-primary);
+      }
+      
+      .field-checkbox input[type="checkbox"]:checked + .checkmark::after {
+        content: '';
+        position: absolute;
+        left: 4px;
+        top: 1px;
+        width: 4px;
+        height: 8px;
+        border: solid white;
+        border-width: 0 2px 2px 0;
+        transform: rotate(45deg);
+      }
+      
+      .field-name {
+        flex: 1;
+        font-size: 13px;
+        color: var(--text-primary);
+        font-family: var(--font-mono);
+      }
+      
+      .field-actions {
+        display: flex;
+        gap: 4px;
+        opacity: 0;
+        transition: opacity 0.2s ease;
+      }
+      
+      .field-item:hover .field-actions {
+        opacity: 1;
+      }
+      
+      .field-actions .btn-icon {
+        padding: 4px;
+        border-radius: 2px;
+        transition: background-color 0.2s ease;
+      }
+      
+      .field-actions .btn-icon:hover {
+        background-color: var(--bg-tertiary);
+      }
+      
+      .fields-footer {
+        padding: 16px 20px;
+        border-top: 1px solid var(--border-color);
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+      
+      /* 分隔条 */
+      .resizer {
+        width: 4px;
+        background-color: var(--border-color);
+        cursor: col-resize;
+        transition: background-color 0.2s ease;
+        position: relative;
+        z-index: 10;
+      }
+      
+      .resizer:hover {
+        background-color: var(--accent-primary);
+      }
+      
+      .resizer.dragging {
+        background-color: var(--accent-primary);
+      }
+      
+      .panel-header {
+        padding: 12px 16px;
+        background-color: var(--bg-primary);
+        border-bottom: 1px solid var(--border-color);
+        font-weight: 500;
+        color: var(--text-secondary);
+        font-size: 14px;
+      }
+      
+      /* 连接面板样式 - VSCode风格 */
+      .connection-panel {
+        width: 250px;
+        background-color: var(--bg-secondary);
+        border-right: 1px solid var(--border-color);
+        display: flex;
+        flex-direction: column;
+        transition: width 0.3s ease, background-color 0.3s ease;
+        overflow: hidden;
+      }
+      
+      .panel-header {
+        padding: 12px 16px;
+        background-color: var(--bg-tertiary);
+        border-bottom: 1px solid var(--border-color);
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text-primary);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      
+      .connection-tree {
+        flex: 1;
+        overflow-y: auto;
+        padding: 8px 0;
+      }
+      
+      /* 连接项样式 */
+      .connection-item {
+        margin: 0;
+        border: none;
+        background: transparent;
+      }
+      
+      .connection-header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 16px;
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--text-primary);
+        cursor: pointer;
+        transition: background-color 0.2s ease;
+        user-select: none;
+      }
+      
+      .connection-header:hover {
+        background-color: var(--bg-hover);
+      }
+      
+      .connection-icon {
+        width: 16px;
+        height: 16px;
+        stroke: var(--text-tertiary);
+        fill: none;
+        transition: stroke 0.3s ease, opacity 0.3s ease;
+        opacity: 0.7;
+      }
+      
+      .connection-header:hover .connection-icon {
+        opacity: 1;
+      }
+      
+      /* 后台心跳判定为断连的连接 */
+      .connection-item.offline .connection-icon {
+        stroke: #ef4444;
+        opacity: 0.5;
+      }
+      .connection-item.offline .connection-name {
+        color: var(--text-tertiary);
+        text-decoration: line-through;
+        text-decoration-color: rgba(239, 68, 68, 0.6);
+      }
+      .connection-item.offline .connection-type-badge {
+        opacity: 0.5;
+      }
+      .connection-item.offline .connection-header::after {
+        content: '已断连';
+        margin-left: auto;
+        margin-right: 8px;
+        font-size: 10px;
+        color: #ef4444;
+        opacity: 0.85;
+      }
+      
+      .database-list {
+        margin-left: 16px;
+        max-height: 0;
+        overflow: hidden;
+        transition: max-height 0.3s ease;
+      }
+      
+      .connection-item.expanded .database-list {
+        max-height: none;
+        overflow: visible;
+      }
+      
+      /* 数据库项样式 */
+      .database-item {
+        margin: 0;
+        border: none;
+        background: transparent;
+      }
+      
+      .database-header {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 16px 4px 32px;
+        font-size: 12px;
+        color: var(--text-secondary);
+        cursor: pointer;
+        transition: background-color 0.2s ease, color 0.2s ease;
+        user-select: none;
+      }
+      
+      .database-header:hover {
+        background-color: var(--bg-hover);
+        color: var(--text-primary);
+      }
+      
+      .database-header .icon {
+        width: 12px;
+        height: 12px;
+        transition: transform 0.2s ease;
+        opacity: 0.7;
+      }
+      
+      .database-header.expanded .icon {
+        transform: rotate(90deg);
+      }
+      
+      .database-name {
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      
+      .table-list {
+        margin-left: 16px;
+        max-height: 0;
+        overflow: hidden;
+        transition: max-height 0.3s ease;
+      }
+      
+      .database-item.expanded .table-list {
+        max-height: none;
+        overflow: visible;
+      }
+      
+      /* 表项样式 */
+      .table-item {
+        display: flex;
+        align-items: center;
+        padding: 3px 16px 3px 48px;
+        margin: 0;
+        border-radius: 0;
+        cursor: pointer;
+        transition: background-color 0.2s ease, color 0.2s ease;
+        font-size: 12px;
+        color: var(--text-muted);
+        border: none;
+        background: transparent;
+        text-align: left;
+        width: 100%;
+      }
+      
+      .table-item:hover {
+        background-color: var(--bg-hover);
+        color: var(--text-primary);
+      }
+      
+      .table-item.selected {
+        background-color: var(--accent-primary);
+        color: white;
+      }
+      
+      .table-item .table-icon {
+        width: 10px;
+        height: 10px;
+        margin-right: 8px;
+        opacity: 0.7;
+      }
+      
+      .table-item.selected .table-icon {
+        opacity: 1;
+      }
+      
+      .table-name {
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      
+      /* 右侧主内容 */
+      .main-panel {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        background-color: var(--bg-primary);
+        transition: background-color 0.3s ease;
+      }
+      
+      /* 标签页导航 */
+      .tab-nav {
+        display: flex;
+        background-color: var(--bg-secondary);
+        border-bottom: 1px solid var(--border-color);
+        overflow-x: auto;
+        transition: background-color 0.3s ease, border-color 0.3s ease;
+        min-height: 32px;
+        max-height: 32px;
+      }
+      
+      .tab-item {
+        padding: 6px 16px;
+        cursor: pointer;
+        border-bottom: 2px solid transparent;
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--text-tertiary);
+        transition: color 0.3s ease, border-color 0.3s ease, background-color 0.3s ease;
+        white-space: nowrap;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        flex-shrink: 0;
+        max-width: 180px;
+      }
+      
+      .tab-item:hover {
+        color: var(--text-secondary);
+        background-color: var(--bg-tertiary);
+      }
+      
+      .tab-item.active {
+        color: var(--accent-primary);
+        border-bottom-color: var(--accent-primary);
+        background-color: var(--bg-primary);
+      }
+      
+      .tab-item span {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        flex: 1;
+        min-width: 0;
+      }
+      
+      /* 标签页内容 */
+      .tab-content {
+        flex: 1;
+        overflow: hidden;
+        padding: 24px;
+        min-height: 0;
+      }
+      
+      /* 标签页面板 */
+      .tab-pane {
+        display: none;
+        height: 100%;
+        min-height: 0;
+      }
+      
+      .tab-pane.active {
+        display: flex;
+        flex-direction: column;
+      }
+      
+      /* 表结构样式 */
+      .table-structure {
+        background-color: var(--bg-primary);
+        border-radius: 8px;
+        box-shadow: var(--shadow-sm);
+        overflow: hidden;
+        transition: background-color 0.3s ease, box-shadow 0.3s ease;
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+        min-height: 0;
+      }
+      
+      .structure-header {
+        padding: 16px 20px;
+        background-color: var(--bg-secondary);
+        border-bottom: 1px solid var(--border-color);
+        font-weight: 600;
+        color: var(--text-secondary);
+        flex-shrink: 0;
+      }
+
+      .data-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 8px 12px;
+        border-top: 1px solid var(--border-light);
+        background-color: var(--bg-primary);
+        flex-shrink: 0;
+        flex-wrap: wrap;
+        position: sticky;
+        bottom: 0;
+        z-index: 20;
+      }
+
+      .data-status-bar {
+        color: var(--text-tertiary);
+        font-size: 12px;
+        line-height: 1.4;
+      }
+
+      .data-status-bar.is-loading {
+        color: var(--accent-primary);
+      }
+
+      .data-status-bar.is-error {
+        color: var(--text-danger);
+      }
+
+      .data-pager {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        color: var(--text-tertiary);
+        font-size: 12px;
+      }
+
+      .data-pager[hidden] {
+        display: none;
+      }
+
+      .data-page-info {
+        min-width: 86px;
+        text-align: center;
+      }
+
+      .data-page-size {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .data-page-size select {
+        padding: 4px 6px;
+        border: 1px solid var(--border-color);
+        border-radius: 4px;
+        background-color: var(--bg-primary);
+        color: var(--text-secondary);
+        font-size: 12px;
+      }
+      
+      .table-container {
+        flex: 1;
+        overflow: auto;
+        max-height: none;
+        min-height: 0;
+        width: 100%;
+      }
+
+      .structure-table {
+        border-collapse: collapse;
+        min-width: 100%;
+        width: 100%;
+        table-layout: fixed;
+      }
+      
+      .structure-table th,
+      .structure-table td {
+        padding: 12px 16px;
+        text-align: left;
+        border-bottom: 1px solid var(--border-light);
+        position: relative;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 50px;
+        box-sizing: border-box;
+      }
+      
+      .structure-table th {
+        background-color: var(--bg-secondary);
+        font-weight: 500;
+        color: var(--text-tertiary);
+        font-size: 13px;
+        white-space: nowrap;
+        user-select: none;
+        position: sticky;
+        top: 0;
+        z-index: 10;
+      }
+      
+      .structure-table th.resizable {
+        position: relative;
+      }
+      
+      .structure-table th .resize-handle {
+        position: absolute;
+        right: 0;
+        top: 0;
+        bottom: 0;
+        width: 6px;
+        z-index: 2;
+        cursor: col-resize;
+        background-color: transparent;
+        transition: background-color 0.2s ease;
+      }
+      
+      .structure-table th .resize-handle:hover,
+      .structure-table th .resize-handle.dragging {
+        background-color: var(--accent-primary);
+      }
+      
+      .structure-table td {
+        font-size: 13px;
+        color: var(--text-primary);
+        cursor: pointer;
+      }
+      
+      .structure-table td.truncated {
+        cursor: pointer;
+      }
+      
+      .structure-table td.truncated:hover {
+        background-color: var(--bg-hover);
+      }
+      
+      .structure-table tr:hover {
+        background-color: var(--bg-secondary);
+      }
+      
+      /* 空状态 */
+      .empty-state {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        height: 100%;
+        color: var(--text-muted);
+        text-align: center;
+      }
+      
+      .empty-icon {
+        width: 64px;
+        height: 64px;
+        stroke: var(--text-muted);
+        fill: none;
+        margin-bottom: 16px;
+      }
+      
+      .empty-title {
+        font-size: 16px;
+        font-weight: 500;
+        margin-bottom: 8px;
+        color: var(--text-tertiary);
+      }
+      
+      .empty-description {
+        font-size: 14px;
+        color: var(--text-muted);
+        max-width: 300px;
+      }
+      
+      /* 模态框样式 */
+      .modal-overlay {
+        display: none;
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        background-color: rgba(0, 0, 0, 0.5);
+        z-index: 1000;
+        align-items: center;
+        justify-content: center;
+      }
+      
+      .modal-overlay.active {
+        display: flex;
+      }
+      
+      .modal {
+        background-color: var(--bg-primary);
+        border-radius: 8px;
+        box-shadow: var(--shadow-lg);
+        width: 400px;
+        max-width: 90%;
+        overflow: hidden;
+      }
+      
+      .modal-header {
+        padding: 16px 20px;
+        background-color: var(--bg-secondary);
+        border-bottom: 1px solid var(--border-color);
+        font-weight: 600;
+        color: var(--text-secondary);
+      }
+      
+      .modal-body {
+        padding: 20px;
+      }
+      
+      .form-group {
+        margin-bottom: 16px;
+      }
+      
+      .form-label {
+        display: block;
+        margin-bottom: 8px;
+        font-size: 14px;
+        font-weight: 500;
+        color: var(--text-secondary);
+      }
+      
+      .form-input, .form-select {
+        width: 100%;
+        padding: 10px 12px;
+        border: 1px solid var(--border-color);
+        border-radius: 4px;
+        background-color: var(--bg-secondary);
+        color: var(--text-primary);
+        font-size: 14px;
+        transition: border-color 0.2s ease, box-shadow 0.2s ease;
+      }
+      
+      .form-input:focus, .form-select:focus {
+        outline: none;
+        border-color: var(--accent-primary);
+        box-shadow: 0 0 0 2px rgba(var(--accent-primary-rgb), 0.1);
+      }
+      
+      .modal-footer {
+        padding: 16px 20px;
+        background-color: var(--bg-secondary);
+        border-top: 1px solid var(--border-color);
+        display: flex;
+        justify-content: flex-end;
+        gap: 12px;
+      }
+      
+      /* —— 新建连接模态框（独立布局 + 深色下 select 可读性）—— */
+      .modal--connection {
+        width: min(440px, 92vw);
+        border-radius: 12px;
+        box-shadow: var(--shadow-lg), 0 0 0 1px rgba(0, 0, 0, 0.04);
+        overflow: hidden;
+      }
+      
+      [data-theme="dark"] .modal--connection {
+        box-shadow: var(--shadow-lg), 0 0 0 1px rgba(255, 255, 255, 0.06);
+      }
+      
+      .modal-header--connection {
+        padding: 18px 22px 16px;
+        background: linear-gradient(180deg, var(--bg-secondary) 0%, var(--bg-primary) 100%);
+        border-bottom: 1px solid var(--border-color);
+      }
+      
+      .connection-modal-title {
+        margin: 0 0 6px;
+        font-size: 17px;
+        font-weight: 600;
+        color: var(--text-primary);
+        letter-spacing: -0.02em;
+      }
+      
+      .connection-modal-sub {
+        margin: 0;
+        font-size: 12px;
+        line-height: 1.45;
+        color: var(--text-tertiary);
+      }
+      
+      .modal-body--connection {
+        padding: 18px 22px 20px;
+      }
+      
+      .connection-section-title {
+        margin: 0 0 12px;
+        font-size: 11px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--text-muted);
+      }
+      
+      .connection-row--2col {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 14px 16px;
+      }
+      
+      @media (max-width: 420px) {
+        .connection-row--2col {
+          grid-template-columns: 1fr;
+        }
+      }
+      
+      .form-group--connection {
+        margin-bottom: 0;
+      }
+      
+      .form-group--connection > .form-label {
+        margin-bottom: 6px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--text-secondary);
+      }
+      
+      .connection-divider {
+        height: 1px;
+        margin: 18px 0;
+        background: linear-gradient(90deg, transparent, var(--border-color), transparent);
+      }
+      
+      .form-group--connection-block {
+        margin-bottom: 14px;
+      }
+      
+      .form-group--connection-block:last-child {
+        margin-bottom: 0;
+      }
+      
+      /* 下拉框：与输入区统一用 bg-input，深色下 color-scheme + 自定义箭头，避免发灰发糊 */
+      .form-select--connection {
+        width: 100%;
+        min-height: 40px;
+        padding: 10px 36px 10px 12px;
+        font-size: 14px;
+        font-weight: 500;
+        line-height: 1.3;
+        border: 1px solid var(--border-color);
+        border-radius: 8px;
+        background-color: var(--bg-input);
+        color: var(--text-primary);
+        cursor: pointer;
+        transition: border-color 0.2s ease, box-shadow 0.2s ease;
+        appearance: none;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+        background-repeat: no-repeat;
+        background-position: right 10px center;
+      }
+      
+      [data-theme="dark"] .form-select--connection {
+        color-scheme: dark;
+        color: #e2e8f0;
+        border-color: #4b5563;
+        background-color: var(--bg-input);
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+      }
+      
+      .form-select--connection:hover {
+        border-color: var(--accent-primary);
+      }
+      
+      .form-select--connection:focus {
+        outline: none;
+        border-color: var(--accent-primary);
+        box-shadow: 0 0 0 3px rgba(52, 152, 219, 0.2);
+      }
+      
+      [data-theme="dark"] .form-select--connection:focus {
+        box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.18);
+      }
+      
+      .form-select--connection option {
+        font-weight: 500;
+        background-color: var(--bg-secondary);
+        color: var(--text-primary);
+      }
+      
+      [data-theme="dark"] .form-select--connection option {
+        background-color: #1e293b;
+        color: #e2e8f0;
+      }
+      
+      .form-input--connection {
+        width: 100%;
+        min-height: 40px;
+        padding: 10px 12px;
+        font-size: 14px;
+        border: 1px solid var(--border-color);
+        border-radius: 8px;
+        background-color: var(--bg-input);
+        color: var(--text-primary);
+        transition: border-color 0.2s ease, box-shadow 0.2s ease;
+      }
+      
+      [data-theme="dark"] .form-input--connection {
+        color: #e2e8f0;
+        border-color: #4b5563;
+      }
+      
+      .form-input--connection:focus {
+        outline: none;
+        border-color: var(--accent-primary);
+        box-shadow: 0 0 0 3px rgba(52, 152, 219, 0.2);
+      }
+      
+      [data-theme="dark"] .form-input--connection:focus {
+        box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.18);
+      }
+      
+      .form-group--connection-block .form-label {
+        margin-bottom: 6px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--text-secondary);
+      }
+      
+      .modal-footer--connection {
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        align-items: center;
+        gap: 10px;
+        padding: 14px 22px 16px;
+        background: var(--bg-tertiary);
+      }
+      
+      /* 连接列表样式 */
+      .connection-list {
+        max-height: 300px;
+        overflow-y: auto;
+      }
+      
+      .connection-list-item {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 12px;
+        border: 1px solid var(--border-color);
+        border-radius: 4px;
+        margin-bottom: 8px;
+        background-color: var(--bg-secondary);
+        transition: background-color 0.2s ease;
+      }
+      
+      .connection-list-item:hover {
+        background-color: var(--bg-hover);
+      }
+      
+      .connection-info {
+        flex: 1;
+      }
+      
+      .connection-name {
+        font-weight: 500;
+        color: var(--text-primary);
+        margin-bottom: 4px;
+      }
+      
+      .connection-type-badge {
+        font-size: 10px;
+        padding: 2px 6px;
+        border-radius: 10px;
+        background-color: var(--bg-tertiary);
+        color: var(--text-secondary);
+        margin-left: 8px;
+        font-weight: 500;
+      }
+      
+      .connection-header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      
+      .database-icon {
+        color: var(--text-secondary);
+      }
+      
+      .monospace {
+        font-family: var(--font-mono);
+      }
+      
+      .pre-wrap {
+        white-space: pre-wrap;
+        word-break: break-all;
+      }
+      
+      .connection-details {
+        font-size: 12px;
+        color: var(--text-muted);
+      }
+      
+      .disconnect-action-btn {
+        padding: 6px 12px;
+        background-color: var(--accent-primary);
+        color: white;
+        border: none;
+        border-radius: 4px;
+        cursor: pointer;
+        font-size: 12px;
+        transition: background-color 0.2s ease;
+      }
+      
+      .disconnect-action-btn:hover {
+        background-color: var(--accent-hover);
+      }
+      
+      .empty-connections {
+        text-align: center;
+        padding: 40px 20px;
+        color: var(--text-muted);
+      }
+      
+      .data-cell-clickable {
+        cursor: pointer;
+      }
+      .data-cell-clickable:hover {
+        outline: 1px solid var(--accent-primary);
+        outline-offset: -1px;
+      }
+      
+      .data-detail-sql-wrap {
+        margin-bottom: 12px;
+      }
+      .data-detail-sql-wrap label,
+      .data-detail-field-wrap label {
+        display: block;
+        font-size: 11px;
+        color: var(--text-muted);
+        margin-bottom: 4px;
+      }
+      #dataDetailSql {
+        width: 100%;
+        min-height: 72px;
+        max-height: 160px;
+        padding: 8px;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        border: 1px solid var(--border-color);
+        border-radius: 4px;
+        background: var(--bg-tertiary);
+        color: var(--text-primary);
+        resize: vertical;
+        box-sizing: border-box;
+      }
+      #dataDetailValueInput {
+        width: 100%;
+        min-height: 120px;
+        max-height: 360px;
+        padding: 8px;
+        font-family: var(--font-mono);
+        font-size: 13px;
+        border: 1px solid var(--border-color);
+        border-radius: 4px;
+        background: var(--bg-secondary);
+        color: var(--text-primary);
+        resize: vertical;
+        box-sizing: border-box;
+      }
+      #dataDetailExecError {
+        margin-top: 8px;
+        padding: 8px;
+        font-size: 12px;
+        color: var(--text-danger, #f87171);
+        background: var(--error-bg, rgba(248, 113, 113, 0.12));
+        border-radius: 4px;
+        white-space: pre-wrap;
+        word-break: break-word;
+        display: none;
+      }
+      #dataDetailExecError:not(:empty) {
+        display: block;
+      }
+      
+      .db-toast {
+        position: fixed;
+        left: 50%;
+        bottom: 28px;
+        transform: translateX(-50%) translateY(20px);
+        padding: 10px 20px;
+        background: var(--bg-tertiary);
+        border: 1px solid var(--border-color);
+        border-radius: 8px;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+        font-size: 13px;
+        color: var(--text-primary);
+        z-index: 10050;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.2s, transform 0.2s;
+      }
+      .db-toast.show {
+        opacity: 1;
+        transform: translateX(-50%) translateY(0);
+        pointer-events: auto;
+      }
+      
+      /* 加载动画 */
+      @keyframes db-spin {
+        to { transform: rotate(360deg); }
+      }
+      .db-spinner {
+        display: inline-block;
+        width: 12px;
+        height: 12px;
+        border: 2px solid var(--border-color);
+        border-top-color: var(--accent-primary);
+        border-radius: 50%;
+        animation: db-spin .6s linear infinite;
+        vertical-align: middle;
+      }
+      .db-spinner--sm {
+        width: 10px;
+        height: 10px;
+        border-width: 1.5px;
+      }
+      .tree-loading-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 12px;
+        font-size: 11px;
+        color: var(--text-muted);
+      }
+      .tree-error-row {
+        padding: 6px 12px;
+        font-size: 11px;
+        color: var(--text-danger, #f87171);
+        line-height: 1.4;
+      }
+      .btn[disabled], .btn-primary[disabled] {
+        opacity: .55;
+        cursor: not-allowed;
+        pointer-events: none;
+      }
+      .btn .db-spinner {
+        margin-right: 4px;
+      }
+      .table-loading-overlay {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        padding: 32px 0;
+        font-size: 12px;
+        color: var(--text-muted);
+      }
+      
+      #dataDetailReadonlyHint {
+        display: none;
+        margin-bottom: 10px;
+        padding: 8px 10px;
+        font-size: 12px;
+        line-height: 1.45;
+        color: var(--text-muted);
+        background: var(--bg-tertiary);
+        border: 1px solid var(--border-color);
+        border-radius: 4px;
+      }
+      #dataDetailReadonlyHint:not(:empty) {
+        display: block;
+      }
+    </style>
+    <script src="js/query-destructive-confirm.js"></script>
+    <script src="js/theme-manager.js"></script>
+    <script src="js/db.js"></script>
+  </head>
+  <body>
+    <div class="db-container">
+      <!-- 主体内容 -->
+      <div class="db-content">
+        <!-- 左侧连接树 -->
+        <div class="connection-panel" id="connectionPanel">
+          <div class="panel-header">
+            <span>连接</span>
+            <div class="panel-actions">
+              <button class="btn-icon" id="newConnectionBtn" title="新建连接">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <line x1="12" y1="5" x2="12" y2="19"></line>
+                  <line x1="5" y1="12" x2="19" y2="12"></line>
+                </svg>
+              </button>
+              <button class="btn-icon" id="disconnectBtn" title="断开连接">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path>
+                  <line x1="12" y1="2" x2="12" y2="12"></line>
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="connection-tree">
+            <!-- 连接列表将从后端动态加载 -->
+          </div>
+        </div>
+        
+        <!-- 分隔条 -->
+        <div class="resizer" id="resizer"></div>
+        
+        <!-- 右侧主内容 -->
+        <div class="main-panel">
+          <!-- 标签页导航 -->
+          <div class="tab-nav" id="tabNav">
+            <!-- 动态标签页将在这里创建 -->
+          </div>
+          
+          <!-- 标签页内容 -->
+          <div class="tab-content" id="tabContent">
+            <!-- 动态标签页内容将在这里创建 -->
+          </div>
+        </div>
+      </div>
+    </div>
+    
+    <!-- 新建连接模态框 -->
+    <div class="modal-overlay" id="connectionModal">
+      <div class="modal modal--connection">
+        <div class="modal-header modal-header--connection">
+          <h2 class="connection-modal-title">新建连接</h2>
+          <p class="connection-modal-sub">可选已保存配置快速填充，或手动填写连接信息</p>
+        </div>
+        <div class="modal-body modal-body--connection">
+          <section class="connection-section" aria-label="快速选择">
+            <h3 class="connection-section-title">快速选择</h3>
+            <div class="connection-row connection-row--2col">
+              <div class="form-group form-group--connection">
+                <label class="form-label" for="savedConnectionSelect">已保存配置</label>
+                <select class="form-select form-select--connection" id="savedConnectionSelect">
+                  <option value="">选择一项…</option>
+                </select>
+              </div>
+              <div class="form-group form-group--connection">
+                <label class="form-label" for="dbType">数据库类型</label>
+                <select class="form-select form-select--connection" id="dbType">
+                  <option value="mysql">MySQL</option>
+                  <option value="redis">Redis</option>
+                  <option value="postgres">PostgreSQL</option>
+                </select>
+              </div>
+            </div>
+          </section>
+          <div class="connection-divider" role="presentation"></div>
+          <section class="connection-section" aria-label="连接信息">
+            <h3 class="connection-section-title">连接信息</h3>
+            <div class="form-group form-group--connection-block">
+              <label class="form-label" for="connectionName">连接名称</label>
+              <input type="text" class="form-input form-input--connection" id="connectionName" placeholder="例如：Local MySQL" autocomplete="off">
+            </div>
+            <div class="form-group form-group--connection-block">
+              <label class="form-label" for="connectionUrl">连接 URL</label>
+              <input type="text" class="form-input form-input--connection" id="connectionUrl" placeholder="例如：mysql://localhost:3306" autocomplete="off">
+            </div>
+          </section>
+        </div>
+        <div class="modal-footer modal-footer--connection">
+          <button type="button" class="btn btn-secondary" id="cancelConnection">取消</button>
+          <button type="button" class="btn btn-secondary" id="saveConfigBtn">保存配置</button>
+          <button type="button" class="btn btn-primary" id="saveConnection">连接</button>
+        </div>
+      </div>
+    </div>
+    
+    <!-- 断开连接模态框 -->
+    <div class="modal-overlay" id="disconnectModal">
+      <div class="modal">
+        <div class="modal-header">断开连接</div>
+        <div class="modal-body">
+          <div class="connection-list" id="connectionList">
+            <!-- 连接列表将动态加载 -->
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" id="closeDisconnectModal">关闭</button>
+        </div>
+      </div>
+    </div>
+    
+    <!-- 数据详情模态框 -->
+    <div class="modal-overlay" id="dataDetailModal">
+      <div class="modal" style="width: 640px; max-width: 92%;">
+        <div class="modal-header" id="dataDetailTitle">数据详情</div>
+        <div class="modal-body">
+          <div id="dataDetailReadonlyHint"></div>
+          <div id="dataDetailSqlSection" style="display: none;">
+            <div class="data-detail-sql-wrap">
+              <label for="dataDetailSql">生成 SQL（只读）</label>
+              <textarea id="dataDetailSql" readonly placeholder="修改下方字段后将生成 UPDATE 语句"></textarea>
+            </div>
+          </div>
+          <div id="dataDetailExecError"></div>
+          <div class="data-detail-field-wrap">
+            <label for="dataDetailValueInput">字段内容</label>
+            <div id="dataDetailFieldDesc" style="font-size:12px;color:var(--text-secondary);margin:2px 0 6px;display:none;"></div>
+            <textarea id="dataDetailValueInput" spellcheck="false"></textarea>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" id="closeDataDetailModal">关闭</button>
+          <button class="btn btn-primary" id="copyDataDetail">复制</button>
+          <button class="btn btn-primary" id="submitDataDetail" disabled>提交</button>
+        </div>
+      </div>
+    </div>
+    
+    <!-- CodeMirror JavaScript -->
+    <script src="https://cdn.jsdelivr.net/npm/codemirror@5.65.12/lib/codemirror.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/codemirror@5.65.12/mode/sql/sql.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/codemirror@5.65.12/addon/edit/closebrackets.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/codemirror@5.65.12/addon/hint/show-hint.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/codemirror@5.65.12/addon/hint/sql-hint.js"></script>
+  </body>
+</html>

@@ -1,0 +1,1237 @@
+use crate::database::{
+    extract_pg_default_db, AutoReconnectEvent, ConnectionManager, DatabaseInfo, PgConn,
+    TableDataResponse, TableField,
+};
+use crate::probe_scheduler;
+use mysql::prelude::*;
+use postgres::SimpleQueryMessage;
+use redis::Commands;
+use tauri::{AppHandle, Emitter};
+
+macro_rules! log {
+    ($msg:expr) => {
+        println!("[DATABASE] {}", $msg);
+    };
+    ($fmt:expr, $($arg:tt)*) => {
+        println!("[DATABASE] {}", format!($fmt, $($arg)*));
+    };
+}
+
+/// 向前端 emit 自动重连结果事件（成功或失败）
+///
+/// 成功时同时把该连接从 scheduler 的 dead 集合移除，
+/// 让后台 probe 在下一轮 tick 恢复对它的监控。
+fn emit_reconnect_event(app: &AppHandle, connection_id: &str, success: bool, message: &str) {
+    if success {
+        probe_scheduler::clear_dead_marker(connection_id);
+    }
+    let event = AutoReconnectEvent {
+        connection_id: connection_id.to_string(),
+        success,
+        message: message.to_string(),
+    };
+    if let Err(err) = app.emit("db-auto-reconnect", &event) {
+        log!("emit db-auto-reconnect 失败: {}", err);
+    }
+}
+
+/// 拿 MySQL 连接；如果途中触发了自动重连，emit `db-auto-reconnect` 事件让前端弹窗。
+fn acquire_mysql_for_command(
+    app: &AppHandle,
+    connection_id: &str,
+) -> Result<mysql::PooledConn, String> {
+    let acquired = ConnectionManager::acquire_mysql_conn(connection_id)?;
+    if acquired.did_reconnect {
+        emit_reconnect_event(
+            app,
+            connection_id,
+            true,
+            "查询前检测到连接断开，已自动重连成功",
+        );
+    }
+    let mut conn = acquired.conn;
+    if let Err(err) = conn.query_drop("SET SESSION net_read_timeout = 10") {
+        log!("设置 net_read_timeout 失败，继续使用默认值: {}", err);
+    }
+    if let Err(err) = conn.query_drop("SET SESSION net_write_timeout = 10") {
+        log!("设置 net_write_timeout 失败，继续使用默认值: {}", err);
+    }
+    Ok(conn)
+}
+
+/// 拿 Redis 连接；如果途中触发了自动重连，emit `db-auto-reconnect` 事件。
+fn acquire_redis_for_command(
+    app: &AppHandle,
+    connection_id: &str,
+) -> Result<redis::Connection, String> {
+    let acquired = ConnectionManager::acquire_redis_conn(connection_id)?;
+    if acquired.did_reconnect {
+        emit_reconnect_event(
+            app,
+            connection_id,
+            true,
+            "执行命令前检测到 Redis 连接断开，已自动重连成功",
+        );
+    }
+    Ok(acquired.conn)
+}
+
+/// 拿 PostgreSQL 连接（按 connection_id + db_name lazy 建立池）；
+/// 如果途中触发了自动重连，emit `db-auto-reconnect` 事件。
+fn acquire_pg_for_command(
+    app: &AppHandle,
+    connection_id: &str,
+    db_name: &str,
+) -> Result<PgConn, String> {
+    let acquired = ConnectionManager::acquire_pg_conn(connection_id, db_name)?;
+    if acquired.did_reconnect {
+        emit_reconnect_event(
+            app,
+            connection_id,
+            true,
+            "查询前检测到 PG 连接断开，已自动重连成功",
+        );
+    }
+    Ok(acquired.conn)
+}
+
+fn pg_default_db_of(connection_id: &str) -> Result<String, String> {
+    let conn = ConnectionManager::get_connection(connection_id)?;
+    extract_pg_default_db(&conn.url)
+        .ok_or_else(|| "PG 连接 URL 中必须指定默认数据库名".to_string())
+}
+
+fn sql_without_leading_comments(mut sql: &str) -> &str {
+    loop {
+        let trimmed = sql.trim_start().trim_start_matches(|ch: char| ch == '(' || ch == ';').trim_start();
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            if let Some(pos) = rest.find('\n') {
+                sql = &rest[pos + 1..];
+                continue;
+            }
+            return "";
+        }
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            if let Some(pos) = rest.find('\n') {
+                sql = &rest[pos + 1..];
+                continue;
+            }
+            return "";
+        }
+        if let Some(rest) = trimmed.strip_prefix("/*") {
+            if let Some(pos) = rest.find("*/") {
+                sql = &rest[pos + 2..];
+                continue;
+            }
+            return "";
+        }
+        return trimmed;
+    }
+}
+
+fn first_sql_keyword(sql: &str) -> String {
+    sql_without_leading_comments(sql)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|ch: char| !ch.is_ascii_alphabetic())
+        .to_uppercase()
+}
+
+fn sql_returns_rows(sql: &str) -> bool {
+    matches!(
+        first_sql_keyword(sql).as_str(),
+        "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "WITH"
+    )
+}
+
+#[tauri::command]
+pub async fn get_databases(
+    app: AppHandle,
+    connection_id: String,
+) -> Result<Vec<DatabaseInfo>, String> {
+    log!("开始获取数据库列表: connection_id={}", connection_id);
+    
+    let conn = ConnectionManager::get_connection(&connection_id)?;
+    log!("获取连接成功: db_type={}", conn.db_type);
+    
+    if conn.db_type == "mysql" {
+        log!("开始获取健康数据库连接");
+        let start = std::time::Instant::now();
+        let mut conn = acquire_mysql_for_command(&app, &connection_id)?;
+        log!("获取数据库连接成功: 耗时 {:?}", start.elapsed());
+        
+        log!("开始查询数据库列表");
+        let databases: Vec<String> = conn
+            .query("SHOW DATABASES")
+            .map_err(|e| format!("查询数据库列表失败: {}", e))?;
+        
+        let mut database_infos = Vec::new();
+        for db_name in databases {
+            if db_name == "information_schema" || db_name == "mysql" || db_name == "performance_schema" || db_name == "sys" {
+                continue;
+            }
+            
+            let use_db_query = format!("USE `{}`", db_name);
+            conn.query_drop(&use_db_query).map_err(|e| format!("切换数据库失败: {}", e))?;
+            
+            let tables: Vec<String> = conn
+                .query("SHOW TABLES")
+                .map_err(|e| format!("查询表列表失败: {}", e))?;
+            
+            database_infos.push(DatabaseInfo {
+                name: db_name.clone(),
+                tables,
+            });
+        }
+        
+        Ok(database_infos)
+    } else if conn.db_type == "redis" {
+        log!("使用 Redis 真实数据");
+        let mut redis_conn = acquire_redis_for_command(&app, &connection_id)?;
+        
+        let db_count: i64 = redis_conn.get("config:databases").unwrap_or(16);
+        
+        let mut database_infos = Vec::new();
+        database_infos.push(DatabaseInfo {
+            name: "db0".to_string(),
+            tables: vec![],
+        });
+        
+        for i in 1..db_count {
+            let key_pattern = format!("db{}:*", i);
+            let keys: Vec<String> = redis::cmd("KEYS")
+                .arg(&key_pattern)
+                .query(&mut redis_conn)
+                .unwrap_or_default();
+            
+            if !keys.is_empty() {
+                database_infos.push(DatabaseInfo {
+                    name: format!("db{}", i),
+                    tables: vec![],
+                });
+            }
+        }
+        
+        Ok(database_infos)
+    } else if conn.db_type == "postgres" || conn.db_type == "postgresql" {
+        let default_db = pg_default_db_of(&connection_id)?;
+        let mut client = acquire_pg_for_command(&app, &connection_id, &default_db)?;
+
+        let db_rows = client
+            .query(
+                "SELECT datname FROM pg_database \
+                 WHERE datistemplate = false AND datallowconn = true \
+                 ORDER BY datname",
+                &[],
+            )
+            .map_err(|e| format!("查询 PG 数据库列表失败: {}", e))?;
+        let db_names: Vec<String> = db_rows
+            .iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect();
+
+        let default_tables: Vec<String> = client
+            .query(
+                "SELECT tablename FROM pg_tables \
+                 WHERE schemaname NOT IN ('pg_catalog', 'information_schema') \
+                 ORDER BY tablename",
+                &[],
+            )
+            .map_err(|e| format!("查询 PG 表列表失败: {}", e))?
+            .iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect();
+
+        let mut result = Vec::new();
+        for name in db_names {
+            let tables = if name == default_db {
+                default_tables.clone()
+            } else {
+                vec![]
+            };
+            result.push(DatabaseInfo { name, tables });
+        }
+        Ok(result)
+    } else {
+        Err("不支持的数据库类型".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn get_table_structure(
+    app: AppHandle,
+    connection_id: String,
+    db_name: String,
+    table_name: String,
+) -> Result<Vec<TableField>, String> {
+    log!("开始获取表结构: connection_id={}, db_name={}, table_name={}", connection_id, db_name, table_name);
+    
+    let conn = ConnectionManager::get_connection(&connection_id)?;
+    
+    if conn.db_type == "mysql" {
+        let mut conn = acquire_mysql_for_command(&app, &connection_id)?;
+        
+        let use_db_query = format!("USE `{}`", db_name);
+        conn.query_drop(&use_db_query).map_err(|e| format!("切换数据库失败: {}", e))?;
+        
+        let query = format!("SHOW FULL COLUMNS FROM `{}`", table_name);
+        let rows: Vec<mysql::Row> = conn.query(query).map_err(|e| format!("查询表结构失败: {}", e))?;
+        
+        let mut fields = Vec::new();
+        for row in rows.iter() {
+            let field: String = row.get(0).ok_or("解析表结构失败")?;
+            let r#type: String = row.get(1).ok_or("解析表结构失败")?;
+            let null: String = row.get(3).ok_or("解析表结构失败")?;
+            let key: String = row.get(4).ok_or("解析表结构失败")?;
+            let default: Option<String> = row.get_opt(5).ok_or("解析表结构失败")?.map_err(|e| format!("解析表结构失败: {}", e))?;
+            let extra: String = row.get(6).ok_or("解析表结构失败")?;
+            let comment: Option<String> = row.get_opt(8).ok_or("解析表结构失败")?.map_err(|e| format!("解析表结构失败: {}", e))?;
+            
+            let (type_name, length) = parse_mysql_type(&r#type);
+            
+            let mut constraints = Vec::new();
+            if key == "PRI" {
+                constraints.push("PRIMARY KEY");
+            } else if key == "UNI" {
+                constraints.push("UNIQUE");
+            } else if key == "MUL" {
+                constraints.push("MULTIPLE");
+            }
+            
+            if null == "NO" {
+                constraints.push("NOT NULL");
+            }
+            
+            if extra.contains("auto_increment") {
+                constraints.push("AUTO_INCREMENT");
+            }
+            
+            let default_value = default.unwrap_or_else(|| "NULL".to_string());
+            let description = comment.unwrap_or_default();
+            
+            fields.push(TableField {
+                field,
+                r#type: type_name,
+                length,
+                constraints: constraints.join(", "),
+                default: default_value,
+                description,
+            });
+        }
+        
+        Ok(fields)
+    } else if conn.db_type == "redis" {
+        Ok(vec![
+            TableField {
+                field: "命令".to_string(),
+                r#type: "STRING".to_string(),
+                length: "-".to_string(),
+                constraints: "".to_string(),
+                default: "".to_string(),
+                description: "执行的 Redis 命令".to_string(),
+            },
+            TableField {
+                field: "结果".to_string(),
+                r#type: "STRING".to_string(),
+                length: "-".to_string(),
+                constraints: "".to_string(),
+                default: "".to_string(),
+                description: "命令执行结果".to_string(),
+            },
+        ])
+    } else if conn.db_type == "postgres" || conn.db_type == "postgresql" {
+        let mut client = acquire_pg_for_command(&app, &connection_id, &db_name)?;
+        let rows = client
+            .query(
+                "SELECT column_name, data_type, character_maximum_length, \
+                        is_nullable, column_default, \
+                        EXISTS (\
+                            SELECT 1 FROM information_schema.table_constraints tc \
+                            JOIN information_schema.key_column_usage kcu \
+                              ON kcu.constraint_name = tc.constraint_name \
+                             AND kcu.table_schema = tc.table_schema \
+                            WHERE tc.constraint_type = 'PRIMARY KEY' \
+                              AND tc.table_name = c.table_name \
+                              AND tc.table_schema = c.table_schema \
+                              AND kcu.column_name = c.column_name\
+                        ) AS is_primary, \
+                        column_comment \
+                 FROM information_schema.columns c \
+                 WHERE table_name = $1 \
+                   AND table_schema NOT IN ('pg_catalog','information_schema') \
+                 ORDER BY ordinal_position",
+                &[&table_name],
+            )
+            .map_err(|e| format!("查询 PG 表结构失败: {}", e))?;
+
+        let mut fields = Vec::new();
+        for row in rows.iter() {
+            let field: String = row.get(0);
+            let data_type: String = row.get(1);
+            let char_max_len: Option<i32> = row.get(2);
+            let is_nullable: String = row.get(3);
+            let default: Option<String> = row.get(4);
+            let is_primary: bool = row.get(5);
+            let comment: Option<String> = row.get(6);
+
+            let length = char_max_len
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "-".to_string());
+
+            let mut constraints = Vec::new();
+            if is_primary {
+                constraints.push("PRIMARY KEY");
+            }
+            if is_nullable == "NO" {
+                constraints.push("NOT NULL");
+            }
+
+            fields.push(TableField {
+                field,
+                r#type: data_type,
+                length,
+                constraints: constraints.join(", "),
+                default: default.unwrap_or_else(|| "NULL".to_string()),
+                description: comment.unwrap_or_default(),
+            });
+        }
+        Ok(fields)
+    } else {
+        Err("不支持的数据库类型".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn get_table_data(
+    app: AppHandle,
+    connection_id: String,
+    db_name: String,
+    table_name: String,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> Result<TableDataResponse, String> {
+    log!("开始获取表数据: connection_id={}, db_name={}, table_name={}", connection_id, db_name, table_name);
+    
+    let conn = ConnectionManager::get_connection(&connection_id)?;
+    
+    if conn.db_type == "mysql" {
+        let mut conn = acquire_mysql_for_command(&app, &connection_id)?;
+        
+        let use_db_query = format!("USE `{}`", db_name);
+        conn.query_drop(&use_db_query).map_err(|e| format!("切换数据库失败: {}", e))?;
+        
+        let limit_value = limit.unwrap_or(100);
+        let offset_value = offset.unwrap_or(0);
+        
+        let query = format!("SELECT * FROM `{}` LIMIT {} OFFSET {}", table_name, limit_value, offset_value);
+        
+        let rows: Vec<mysql::Row> = conn.query(query).map_err(|e| format!("查询执行失败: {}", e))?;
+
+        if rows.is_empty() {
+            let count_query = format!("SELECT COUNT(*) FROM `{}`", table_name);
+            let total_result = conn.query_first::<usize, _>(count_query).ok().flatten();
+
+            return Ok(TableDataResponse {
+                table_name,
+                data: vec![],
+                total: total_result.unwrap_or(0),
+                total_exact: total_result.is_some(),
+            });
+        }
+
+        let first_row = &rows[0];
+        let columns = first_row.columns();
+        let column_names: Vec<String> = columns.iter().map(|col| col.name_str().to_string()).collect();
+        
+        let mut result = Vec::new();
+        for row in rows.into_iter() {
+            let mut map = serde_json::Map::new();
+            
+            for (col_idx, column_name) in column_names.iter().enumerate() {
+                let value = match row.get_opt::<mysql::Value, _>(col_idx) {
+                    Some(Ok(v)) => match v {
+                        mysql::Value::NULL => serde_json::Value::Null,
+                        mysql::Value::Int(i) => serde_json::Value::Number(serde_json::Number::from(i)),
+                        mysql::Value::UInt(u) => serde_json::Value::Number(serde_json::Number::from(u)),
+                        mysql::Value::Float(f) => serde_json::Value::Number(serde_json::Number::from_f64(f.into()).unwrap_or(serde_json::Number::from(0))),
+                        mysql::Value::Double(d) => serde_json::Value::Number(serde_json::Number::from_f64(d).unwrap_or(serde_json::Number::from(0))),
+                        mysql::Value::Bytes(b) => {
+                            let str_value = String::from_utf8_lossy(&b).to_string();
+                            serde_json::Value::String(str_value)
+                        },
+                        mysql::Value::Date(year, month, day, hour, minute, second, _microsecond) => {
+                            let date_str = format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", year, month, day, hour, minute, second);
+                            serde_json::Value::String(date_str)
+                        }
+                        mysql::Value::Time(is_negative, days, hours, minutes, seconds, microseconds) => {
+                            let time_str = format!("{}{}d {}h {}m {}s {}us", if is_negative { "-" } else { "" }, days, hours, minutes, seconds, microseconds);
+                            serde_json::Value::String(time_str)
+                        }
+                    },
+                    _ => serde_json::Value::Null,
+                };
+                map.insert(column_name.clone(), value);
+            }
+            result.push(serde_json::Value::Object(map));
+        }
+        
+        let count_query = format!("SELECT COUNT(*) FROM `{}`", table_name);
+        let total_result = conn.query_first::<usize, _>(count_query).ok().flatten();
+        let total_value = total_result.unwrap_or(result.len());
+        let total_exact = total_result.is_some();
+
+        Ok(TableDataResponse {
+            table_name,
+            data: result,
+            total: total_value,
+            total_exact,
+        })
+    } else if conn.db_type == "redis" {
+        Ok(TableDataResponse {
+            table_name: "redis_console".to_string(),
+            data: vec![],
+            total: 0,
+            total_exact: true,
+        })
+    } else if conn.db_type == "postgres" || conn.db_type == "postgresql" {
+        let mut client = acquire_pg_for_command(&app, &connection_id, &db_name)?;
+        let limit_value = limit.unwrap_or(100);
+        let offset_value = offset.unwrap_or(0);
+        let table_quoted = quote_pg_ident(&table_name);
+
+        let sql = format!(
+            "SELECT * FROM {} LIMIT {} OFFSET {}",
+            table_quoted, limit_value, offset_value
+        );
+        let msgs = client
+            .simple_query(&sql)
+            .map_err(|e| format!("查询执行失败: {}", e))?;
+        let data_rows = pg_simple_rows_to_json(&msgs);
+
+        let count_sql = format!("SELECT COUNT(*) FROM {}", table_quoted);
+        let total_pair = client
+            .query_one(count_sql.as_str(), &[])
+            .ok()
+            .and_then(|r| r.try_get::<_, i64>(0).ok())
+            .map(|n| n as usize);
+
+        let total = total_pair.unwrap_or(data_rows.len());
+        let total_exact = total_pair.is_some();
+
+        Ok(TableDataResponse {
+            table_name,
+            data: data_rows,
+            total,
+            total_exact,
+        })
+    } else {
+        Err("不支持的数据库类型".to_string())
+    }
+}
+
+/// PG 标识符引用：双引号包裹并对内部双引号转义。
+fn quote_pg_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+/// 把 simple_query 的返回值转换为 [{col: val}, ...] 形式。
+fn pg_simple_rows_to_json(msgs: &[SimpleQueryMessage]) -> Vec<serde_json::Value> {
+    let mut columns: Vec<String> = Vec::new();
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    for msg in msgs {
+        if let SimpleQueryMessage::Row(row) = msg {
+            if columns.is_empty() {
+                columns = row.columns().iter().map(|c| c.name().to_string()).collect();
+            }
+            let mut map = serde_json::Map::new();
+            for (i, col) in columns.iter().enumerate() {
+                let val = match row.try_get(i).ok().flatten() {
+                    Some(s) => serde_json::Value::String(s.to_string()),
+                    None => serde_json::Value::Null,
+                };
+                map.insert(col.clone(), val);
+            }
+            rows.push(serde_json::Value::Object(map));
+        }
+    }
+    rows
+}
+
+#[tauri::command]
+pub async fn execute_sql_query(
+    app: AppHandle,
+    connection_id: String,
+    db_name: String,
+    sql: String,
+) -> Result<TableDataResponse, String> {
+    log!("开始执行查询: connection_id={}, db_name={}, sql={}", connection_id, db_name, sql);
+    
+    let conn = ConnectionManager::get_connection(&connection_id)?;
+    
+    if conn.db_type == "mysql" {
+        let mut conn = acquire_mysql_for_command(&app, &connection_id)?;
+        
+        let use_db_query = format!("USE `{}`", db_name);
+        conn.query_drop(&use_db_query).map_err(|e| format!("切换数据库失败: {}", e))?;
+
+        if !sql_returns_rows(&sql) {
+            conn.query_drop(&sql).map_err(|e| format!("SQL 执行失败: {}", e))?;
+            let affected_rows = conn.affected_rows();
+            let last_insert_id = conn.last_insert_id();
+            let statement_type = first_sql_keyword(&sql);
+            let mut result = serde_json::Map::new();
+            result.insert("__aigo_result_type".to_string(), serde_json::Value::String("execution".to_string()));
+            result.insert("执行结果".to_string(), serde_json::Value::String("执行成功".to_string()));
+            result.insert("语句类型".to_string(), serde_json::Value::String(statement_type));
+            result.insert("影响行数".to_string(), serde_json::Value::Number(serde_json::Number::from(affected_rows)));
+            let last_insert_id_value = if last_insert_id > 0 {
+                serde_json::Value::Number(serde_json::Number::from(last_insert_id))
+            } else {
+                serde_json::Value::String("无".to_string())
+            };
+            result.insert("最后插入 ID".to_string(), last_insert_id_value);
+            return Ok(TableDataResponse {
+                table_name: "execution_result".to_string(),
+                data: vec![serde_json::Value::Object(result)],
+                total: 1,
+                total_exact: true,
+            });
+        }
+        
+        let rows: Vec<mysql::Row> = conn.query(&sql).map_err(|e| format!("SQL 查询执行失败: {}", e))?;
+        
+        if rows.is_empty() {
+            return Ok(TableDataResponse {
+                table_name: "query_result".to_string(),
+                data: vec![],
+                total: 0,
+                total_exact: true,
+            });
+        }
+        
+        let first_row = &rows[0];
+        let columns = first_row.columns();
+        let column_names: Vec<String> = columns.iter().map(|col| col.name_str().to_string()).collect();
+        
+        let mut result = Vec::new();
+        for row in rows.iter() {
+            let mut map = serde_json::Map::new();
+            
+            for (col_idx, column_name) in column_names.iter().enumerate() {
+                let value = match row.get_opt::<mysql::Value, _>(col_idx) {
+                    Some(Ok(v)) => match v {
+                        mysql::Value::NULL => serde_json::Value::Null,
+                        mysql::Value::Int(i) => serde_json::Value::Number(serde_json::Number::from(i)),
+                        mysql::Value::UInt(u) => serde_json::Value::Number(serde_json::Number::from(u)),
+                        mysql::Value::Float(f) => serde_json::Value::Number(serde_json::Number::from_f64(f.into()).unwrap_or(serde_json::Number::from(0))),
+                        mysql::Value::Double(d) => serde_json::Value::Number(serde_json::Number::from_f64(d).unwrap_or(serde_json::Number::from(0))),
+                        mysql::Value::Bytes(b) => {
+                            let str_value = String::from_utf8_lossy(&b).to_string();
+                            serde_json::Value::String(str_value)
+                        },
+                        mysql::Value::Date(year, month, day, hour, minute, second, _microsecond) => {
+                            let date_str = format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", year, month, day, hour, minute, second);
+                            serde_json::Value::String(date_str)
+                        }
+                        mysql::Value::Time(is_negative, days, hours, minutes, seconds, microseconds) => {
+                            let time_str = format!("{}{}d {}h {}m {}s {}us", if is_negative { "-" } else { "" }, days, hours, minutes, seconds, microseconds);
+                            serde_json::Value::String(time_str)
+                        }
+                    },
+                    _ => serde_json::Value::Null,
+                };
+                map.insert(column_name.clone(), value);
+            }
+            result.push(serde_json::Value::Object(map));
+        }
+        
+        let total = result.len();
+        Ok(TableDataResponse {
+            table_name: "query_result".to_string(),
+            data: result,
+            total,
+            total_exact: true,
+        })
+    } else if conn.db_type == "redis" {
+        execute_redis_command(&app, &connection_id, &db_name, &sql)
+    } else if conn.db_type == "postgres" || conn.db_type == "postgresql" {
+        execute_pg_query(&app, &connection_id, &db_name, &sql)
+    } else {
+        Err("不支持的数据库类型".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn generate_sql_from_nl(
+    connection_id: String,
+    _db_name: String,
+    nl: String,
+    db_type: Option<String>,
+    schema_hint: Option<String>,
+) -> Result<String, String> {
+    // 推断 db_type：前端未传时按连接配置取
+    let effective_db_type = db_type
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            crate::commands::connection::get_db_type_by_id(&connection_id)
+        })
+        .unwrap_or_else(|| "MySQL".to_string());
+
+    // 注意：ai::generate_sql 内部走的是 reqwest::blocking，不能直接在 async 上下文里调，
+    // 否则 tokio 会 panic（Cannot drop a runtime in a context where blocking is not allowed）。
+    let nl_owned = nl;
+    let hint_owned = schema_hint;
+    let join_result = tokio::task::spawn_blocking(move || {
+        let hint_ref = hint_owned.as_deref().filter(|s| !s.is_empty());
+        crate::ai::generate_sql(&nl_owned, &effective_db_type, hint_ref)
+    })
+    .await
+    .map_err(|e| format!("AI 任务执行异常: {}", e))?;
+
+    match join_result {
+        Ok((sql, profile_id)) => {
+            log!("AI 生成 SQL 成功 (profile: {}): {}", profile_id, sql);
+            // 去除 markdown 代码块包裹（保险起见，提示词已说不要 fences，但模型偶尔违规）
+            Ok(strip_code_fences(&sql))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn strip_code_fences(s: &str) -> String {
+    let t = s.trim();
+    if let Some(stripped) = t.strip_prefix("```") {
+        let after_first = stripped
+            .split_once('\n')
+            .map(|(_, rest)| rest)
+            .unwrap_or(stripped);
+        if let Some(body) = after_first.rsplit_once("```") {
+            return body.0.trim().to_string();
+        }
+    }
+    t.to_string()
+}
+
+/// 按需拉取某个 PG 数据库的表列表（前端展开"非默认 db"时使用 lazy 加载）。
+#[tauri::command]
+pub async fn get_pg_tables(
+    app: AppHandle,
+    connection_id: String,
+    db_name: String,
+) -> Result<Vec<String>, String> {
+    log!("获取 PG 表列表: connection_id={}, db_name={}", connection_id, db_name);
+    let conn = ConnectionManager::get_connection(&connection_id)?;
+    if conn.db_type != "postgres" && conn.db_type != "postgresql" {
+        return Err("仅 PostgreSQL 连接支持此操作".to_string());
+    }
+
+    let mut client = acquire_pg_for_command(&app, &connection_id, &db_name)?;
+    let rows = client
+        .query(
+            "SELECT tablename FROM pg_tables \
+             WHERE schemaname NOT IN ('pg_catalog', 'information_schema') \
+             ORDER BY tablename",
+            &[],
+        )
+        .map_err(|e| format!("查询 PG 表列表失败: {}", e))?;
+    Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect())
+}
+
+/// 把任意"返回行"的 SQL 包成子查询执行，附带 COUNT(*) 拿总行数。
+/// 用于数据 tab 的翻页：无论用户写的 SQL 是 `SELECT *` 还是带 WHERE/ORDER BY 的复杂查询，
+/// 翻页都按 "外层 LIMIT/OFFSET 包子查询" 的方式重跑，保证翻页和实际 SQL 状态联动。
+#[tauri::command]
+pub async fn execute_sql_paged(
+    app: AppHandle,
+    connection_id: String,
+    db_name: String,
+    sql: String,
+    limit: u32,
+    offset: u32,
+) -> Result<TableDataResponse, String> {
+    log!(
+        "分页执行: connection_id={}, db_name={}, sql_len={}, limit={}, offset={}",
+        connection_id, db_name, sql.len(), limit, offset
+    );
+
+    let cleaned = sql.trim().trim_end_matches(';').trim();
+    if cleaned.is_empty() {
+        return Err("SQL 为空".to_string());
+    }
+    if !sql_returns_rows(cleaned) {
+        return Err("分页执行仅支持 SELECT / WITH / SHOW / EXPLAIN 等返回结果集的语句".to_string());
+    }
+
+    let conn = ConnectionManager::get_connection(&connection_id)?;
+
+    if conn.db_type == "mysql" {
+        let mut conn = acquire_mysql_for_command(&app, &connection_id)?;
+        let use_db_query = format!("USE `{}`", db_name);
+        conn.query_drop(&use_db_query)
+            .map_err(|e| format!("切换数据库失败: {}", e))?;
+
+        let data_sql = format!(
+            "SELECT * FROM ({}) AS `_aigo_paged` LIMIT {} OFFSET {}",
+            cleaned, limit, offset
+        );
+        let count_sql = format!("SELECT COUNT(*) FROM ({}) AS `_aigo_cnt`", cleaned);
+
+        let rows: Vec<mysql::Row> = conn
+            .query(data_sql)
+            .map_err(|e| format!("分页查询失败: {}", e))?;
+        let data = mysql_rows_to_json(rows);
+        let data_len = data.len();
+        let total_opt: Option<usize> = conn.query_first::<usize, _>(count_sql).ok().flatten();
+
+        Ok(TableDataResponse {
+            table_name: "query_result".to_string(),
+            data,
+            total: total_opt.unwrap_or(data_len),
+            total_exact: total_opt.is_some(),
+        })
+    } else if conn.db_type == "postgres" || conn.db_type == "postgresql" {
+        let mut client = acquire_pg_for_command(&app, &connection_id, &db_name)?;
+
+        let data_sql = format!(
+            "SELECT * FROM ({}) AS _aigo_paged LIMIT {} OFFSET {}",
+            cleaned, limit, offset
+        );
+        let count_sql = format!("SELECT COUNT(*) FROM ({}) AS _aigo_cnt", cleaned);
+
+        let msgs = client
+            .simple_query(&data_sql)
+            .map_err(|e| format!("分页查询失败: {}", e))?;
+        let data = pg_simple_rows_to_json(&msgs);
+        let data_len = data.len();
+
+        let total_opt = client
+            .query_one(count_sql.as_str(), &[])
+            .ok()
+            .and_then(|r| r.try_get::<_, i64>(0).ok())
+            .map(|n| n as usize);
+
+        Ok(TableDataResponse {
+            table_name: "query_result".to_string(),
+            data,
+            total: total_opt.unwrap_or(data_len),
+            total_exact: total_opt.is_some(),
+        })
+    } else {
+        Err("分页执行仅支持 SQL 数据库（MySQL / PostgreSQL）".to_string())
+    }
+}
+
+fn mysql_value_to_json(v: mysql::Value) -> serde_json::Value {
+    match v {
+        mysql::Value::NULL => serde_json::Value::Null,
+        mysql::Value::Int(i) => serde_json::Value::Number(serde_json::Number::from(i)),
+        mysql::Value::UInt(u) => serde_json::Value::Number(serde_json::Number::from(u)),
+        mysql::Value::Float(f) => serde_json::Value::Number(
+            serde_json::Number::from_f64(f.into()).unwrap_or_else(|| serde_json::Number::from(0)),
+        ),
+        mysql::Value::Double(d) => serde_json::Value::Number(
+            serde_json::Number::from_f64(d).unwrap_or_else(|| serde_json::Number::from(0)),
+        ),
+        mysql::Value::Bytes(b) => serde_json::Value::String(String::from_utf8_lossy(&b).to_string()),
+        mysql::Value::Date(year, month, day, hour, minute, second, _us) => {
+            serde_json::Value::String(format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                year, month, day, hour, minute, second
+            ))
+        }
+        mysql::Value::Time(neg, days, hours, minutes, seconds, microseconds) => {
+            serde_json::Value::String(format!(
+                "{}{}d {}h {}m {}s {}us",
+                if neg { "-" } else { "" },
+                days,
+                hours,
+                minutes,
+                seconds,
+                microseconds
+            ))
+        }
+    }
+}
+
+fn mysql_rows_to_json(rows: Vec<mysql::Row>) -> Vec<serde_json::Value> {
+    let column_names: Vec<String> = match rows.first() {
+        Some(first) => first
+            .columns()
+            .iter()
+            .map(|c| c.name_str().to_string())
+            .collect(),
+        None => return Vec::new(),
+    };
+    let mut result = Vec::with_capacity(rows.len());
+    for row in rows.into_iter() {
+        let mut map = serde_json::Map::new();
+        for (idx, name) in column_names.iter().enumerate() {
+            let v = match row.get_opt::<mysql::Value, _>(idx) {
+                Some(Ok(v)) => mysql_value_to_json(v),
+                _ => serde_json::Value::Null,
+            };
+            map.insert(name.clone(), v);
+        }
+        result.push(serde_json::Value::Object(map));
+    }
+    result
+}
+
+fn execute_pg_query(
+    app: &AppHandle,
+    connection_id: &str,
+    db_name: &str,
+    sql: &str,
+) -> Result<TableDataResponse, String> {
+    let mut client = acquire_pg_for_command(app, connection_id, db_name)?;
+
+    let msgs = client
+        .simple_query(sql)
+        .map_err(|e| format!("SQL 执行失败: {}", e))?;
+
+    let returns_rows = sql_returns_rows(sql);
+
+    if !returns_rows {
+        let mut affected: u64 = 0;
+        for msg in &msgs {
+            if let SimpleQueryMessage::CommandComplete(n) = msg {
+                affected = *n;
+            }
+        }
+        let statement_type = first_sql_keyword(sql);
+        let mut result = serde_json::Map::new();
+        result.insert(
+            "__aigo_result_type".to_string(),
+            serde_json::Value::String("execution".to_string()),
+        );
+        result.insert(
+            "执行结果".to_string(),
+            serde_json::Value::String("执行成功".to_string()),
+        );
+        result.insert(
+            "语句类型".to_string(),
+            serde_json::Value::String(statement_type),
+        );
+        result.insert(
+            "影响行数".to_string(),
+            serde_json::Value::Number(serde_json::Number::from(affected)),
+        );
+        result.insert(
+            "最后插入 ID".to_string(),
+            serde_json::Value::String("无".to_string()),
+        );
+        return Ok(TableDataResponse {
+            table_name: "execution_result".to_string(),
+            data: vec![serde_json::Value::Object(result)],
+            total: 1,
+            total_exact: true,
+        });
+    }
+
+    let data = pg_simple_rows_to_json(&msgs);
+    let total = data.len();
+    Ok(TableDataResponse {
+        table_name: "query_result".to_string(),
+        data,
+        total,
+        total_exact: true,
+    })
+}
+
+fn execute_redis_command(
+    app: &AppHandle,
+    connection_id: &str,
+    _db_name: &str,
+    command: &str,
+) -> Result<TableDataResponse, String> {
+    log!("执行 Redis 命令: {}", command);
+    
+    let mut conn = acquire_redis_for_command(app, connection_id)?;
+    
+    let parts: Vec<&str> = command.split_whitespace().collect();
+    if parts.is_empty() {
+        return Err("命令不能为空".to_string());
+    }
+    
+    let cmd_name = parts[0].to_uppercase();
+    let args: Vec<&str> = parts[1..].to_vec();
+    
+    let result_value = match cmd_name.as_str() {
+        "SET" => {
+            if args.len() < 2 {
+                return Err("SET 命令需要至少 2 个参数: SET key value".to_string());
+            }
+            let key = args[0];
+            let value = args[1..].join(" ");
+            let _: () = conn.set(key, value).map_err(|e| format!("SET 失败: {}", e))?;
+            "OK".to_string()
+        }
+        "GET" => {
+            if args.is_empty() {
+                return Err("GET 命令需要 1 个参数: GET key".to_string());
+            }
+            let result: Option<String> = conn.get(args[0]).map_err(|e| format!("GET 失败: {}", e))?;
+            result.unwrap_or_else(|| "(nil)".to_string())
+        }
+        "DEL" => {
+            if args.is_empty() {
+                return Err("DEL 命令需要至少 1 个参数: DEL key [key ...]".to_string());
+            }
+            let keys: Vec<&str> = args.to_vec();
+            let count: i64 = conn.del(&keys).map_err(|e| format!("DEL 失败: {}", e))?;
+            format!("(integer) {}", count)
+        }
+        "KEYS" => {
+            if args.is_empty() {
+                return Err("KEYS 命令需要 1 个参数: KEYS pattern".to_string());
+            }
+            let keys: Vec<String> = redis::cmd("KEYS")
+                .arg(args[0])
+                .query(&mut conn)
+                .map_err(|e| format!("KEYS 失败: {}", e))?;
+            if keys.is_empty() {
+                "(empty list)".to_string()
+            } else {
+                keys.iter()
+                    .enumerate()
+                    .map(|(i, k)| format!("{}) \"{}\"", i + 1, k))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        "EXISTS" => {
+            if args.is_empty() {
+                return Err("EXISTS 命令需要至少 1 个参数: EXISTS key [key ...]".to_string());
+            }
+            let count: i64 = conn.exists(&args).map_err(|e| format!("EXISTS 失败: {}", e))?;
+            format!("(integer) {}", count)
+        }
+        "INCR" | "INCRBY" => {
+            if args.is_empty() {
+                return Err(format!("{} 命令需要参数", cmd_name));
+            }
+            let result: i64 = if cmd_name == "INCR" {
+                conn.incr(args[0], 1).map_err(|e| format!("INCR 失败: {}", e))?
+            } else {
+                if args.len() < 2 {
+                    return Err("INCRBY 命令需要 2 个参数: INCRBY key increment".to_string());
+                }
+                let incr: i64 = args[1].parse().map_err(|_| "增量必须是整数")?;
+                conn.incr(args[0], incr).map_err(|e| format!("INCRBY 失败: {}", e))?
+            };
+            format!("(integer) {}", result)
+        }
+        "DECR" | "DECRBY" => {
+            if args.is_empty() {
+                return Err(format!("{} 命令需要参数", cmd_name));
+            }
+            let result: i64 = if cmd_name == "DECR" {
+                conn.decr(args[0], 1).map_err(|e| format!("DECR 失败: {}", e))?
+            } else {
+                if args.len() < 2 {
+                    return Err("DECRBY 命令需要 2 个参数: DECRBY key decrement".to_string());
+                }
+                let decr: i64 = args[1].parse().map_err(|_| "减量必须是整数")?;
+                conn.decr(args[0], decr).map_err(|e| format!("DECRBY 失败: {}", e))?
+            };
+            format!("(integer) {}", result)
+        }
+        "LPUSH" => {
+            if args.len() < 2 {
+                return Err("LPUSH 命令需要至少 2 个参数: LPUSH key value [value ...]".to_string());
+            }
+            let values: Vec<&str> = args[1..].to_vec();
+            let count: i64 = conn.lpush(args[0], &values).map_err(|e| format!("LPUSH 失败: {}", e))?;
+            format!("(integer) {}", count)
+        }
+        "RPUSH" => {
+            if args.len() < 2 {
+                return Err("RPUSH 命令需要至少 2 个参数: RPUSH key value [value ...]".to_string());
+            }
+            let values: Vec<&str> = args[1..].to_vec();
+            let count: i64 = conn.rpush(args[0], &values).map_err(|e| format!("RPUSH 失败: {}", e))?;
+            format!("(integer) {}", count)
+        }
+        "LPOP" => {
+            if args.is_empty() {
+                return Err("LPOP 命令需要 1 个参数: LPOP key".to_string());
+            }
+            let result: Option<String> = conn.lpop(args[0], None).map_err(|e| format!("LPOP 失败: {}", e))?;
+            result.unwrap_or_else(|| "(nil)".to_string())
+        }
+        "RPOP" => {
+            if args.is_empty() {
+                return Err("RPOP 命令需要 1 个参数: RPOP key".to_string());
+            }
+            let result: Option<String> = conn.rpop(args[0], None).map_err(|e| format!("RPOP 失败: {}", e))?;
+            result.unwrap_or_else(|| "(nil)".to_string())
+        }
+        "LRANGE" => {
+            if args.len() < 3 {
+                return Err("LRANGE 命令需要 3 个参数: LRANGE key start stop".to_string());
+            }
+            let start: isize = args[1].parse().map_err(|_| "start 必须是整数")?;
+            let stop: isize = args[2].parse().map_err(|_| "stop 必须是整数")?;
+            let result: Vec<String> = conn.lrange(args[0], start, stop).map_err(|e| format!("LRANGE 失败: {}", e))?;
+            if result.is_empty() {
+                "(empty list)".to_string()
+            } else {
+                result.iter()
+                    .enumerate()
+                    .map(|(i, v)| format!("{}) \"{}\"", i + 1, v))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        "HSET" => {
+            if args.len() < 3 {
+                return Err("HSET 命令需要至少 3 个参数: HSET key field value".to_string());
+            }
+            let count: i64 = conn.hset(args[0], args[1], args[2..].join(" ")).map_err(|e| format!("HSET 失败: {}", e))?;
+            format!("(integer) {}", count)
+        }
+        "HGET" => {
+            if args.len() < 2 {
+                return Err("HGET 命令需要 2 个参数: HGET key field".to_string());
+            }
+            let result: Option<String> = conn.hget(args[0], args[1]).map_err(|e| format!("HGET 失败: {}", e))?;
+            result.unwrap_or_else(|| "(nil)".to_string())
+        }
+        "HGETALL" => {
+            if args.is_empty() {
+                return Err("HGETALL 命令需要 1 个参数: HGETALL key".to_string());
+            }
+            let result: std::collections::HashMap<String, String> = conn.hgetall(args[0]).map_err(|e| format!("HGETALL 失败: {}", e))?;
+            if result.is_empty() {
+                "(empty hash)".to_string()
+            } else {
+                result.iter()
+                    .enumerate()
+                    .map(|(i, (k, v))| format!("{}) \"{}\"\n   \"{}\"", i * 2 + 1, k, v))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        "SADD" => {
+            if args.len() < 2 {
+                return Err("SADD 命令需要至少 2 个参数: SADD key member [member ...]".to_string());
+            }
+            let members: Vec<&str> = args[1..].to_vec();
+            let count: i64 = conn.sadd(args[0], &members).map_err(|e| format!("SADD 失败: {}", e))?;
+            format!("(integer) {}", count)
+        }
+        "SMEMBERS" => {
+            if args.is_empty() {
+                return Err("SMEMBERS 命令需要 1 个参数: SMEMBERS key".to_string());
+            }
+            let result: std::collections::HashSet<String> = conn.smembers(args[0]).map_err(|e| format!("SMEMBERS 失败: {}", e))?;
+            if result.is_empty() {
+                "(empty set)".to_string()
+            } else {
+                result.iter()
+                    .enumerate()
+                    .map(|(i, m)| format!("{}) \"{}\"", i + 1, m))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        "TTL" => {
+            if args.is_empty() {
+                return Err("TTL 命令需要 1 个参数: TTL key".to_string());
+            }
+            let ttl: i64 = conn.ttl(args[0]).map_err(|e| format!("TTL 失败: {}", e))?;
+            format!("(integer) {}", ttl)
+        }
+        "EXPIRE" => {
+            if args.len() < 2 {
+                return Err("EXPIRE 命令需要 2 个参数: EXPIRE key seconds".to_string());
+            }
+            let seconds: i64 = args[1].parse().map_err(|_| "seconds 必须是整数")?;
+            let result: i64 = conn.expire(args[0], seconds).map_err(|e| format!("EXPIRE 失败: {}", e))?;
+            format!("(integer) {}", result)
+        }
+        "TYPE" => {
+            if args.is_empty() {
+                return Err("TYPE 命令需要 1 个参数: TYPE key".to_string());
+            }
+            let type_str: String = redis::cmd("TYPE")
+                .arg(args[0])
+                .query(&mut conn)
+                .map_err(|e| format!("TYPE 失败: {}", e))?;
+            type_str
+        }
+        "PING" => {
+            let result: String = redis::cmd("PING")
+                .query(&mut conn)
+                .map_err(|e| format!("PING 失败: {}", e))?;
+            result
+        }
+        "DBSIZE" => {
+            let count: i64 = redis::cmd("DBSIZE")
+                .query(&mut conn)
+                .map_err(|e| format!("DBSIZE 失败: {}", e))?;
+            format!("(integer) {}", count)
+        }
+        "FLUSHDB" => {
+            let _: () = redis::cmd("FLUSHDB")
+                .query(&mut conn)
+                .map_err(|e| format!("FLUSHDB 失败: {}", e))?;
+            "OK".to_string()
+        }
+        "INFO" => {
+            let info: String = redis::cmd("INFO")
+                .arg(args.first().unwrap_or(&""))
+                .query(&mut conn)
+                .map_err(|e| format!("INFO 失败: {}", e))?;
+            info
+        }
+        _ => {
+            let mut cmd = redis::cmd(&cmd_name);
+            for arg in args {
+                cmd.arg(arg);
+            }
+            let result: redis::Value = cmd.query(&mut conn).map_err(|e| format!("命令执行失败: {}", e))?;
+            format!("{:?}", result)
+        }
+    };
+    
+    let data = vec![
+        serde_json::json!({
+            "命令": command,
+            "结果": result_value
+        })
+    ];
+    
+    Ok(TableDataResponse {
+        table_name: "redis_result".to_string(),
+        data,
+        total: 1,
+        total_exact: true,
+    })
+}
+
+#[tauri::command]
+pub async fn add_redis_database(connection_id: String, db_name: String) -> Result<String, String> {
+    log!("添加 Redis 数据库: connection_id={}, db_name={}", connection_id, db_name);
+    
+    let conn = ConnectionManager::get_connection(&connection_id)?;
+    if conn.db_type != "redis" {
+        return Err("只有 Redis 连接支持此操作".to_string());
+    }
+    
+    let _client = ConnectionManager::get_or_create_redis_client(&connection_id)?;
+    
+    Ok(format!("数据库 {} 已添加", db_name))
+}
+
+fn parse_mysql_type(type_str: &str) -> (String, String) {
+    if type_str.contains('(') {
+        let parts: Vec<&str> = type_str.split('(').collect();
+        let type_name = parts[0].to_string();
+        let length = parts[1].trim_end_matches(')').to_string();
+        (type_name, length)
+    } else {
+        (type_str.to_string(), "-".to_string())
+    }
+}

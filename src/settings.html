@@ -1,0 +1,675 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>设置</title>
+    <link rel="icon" href="assets/app-icon.png" type="image/png" />
+    <link rel="stylesheet" href="shared.css">
+    <style>
+      .settings-content {
+        padding: 40px;
+        height: 100%;
+        overflow-y: auto;
+        background-color: var(--bg-primary);
+        transition: background-color 0.3s ease, color 0.3s ease;
+      }
+      
+      .settings-section {
+        background-color: var(--bg-secondary);
+        border-radius: 12px;
+        padding: 24px;
+        margin-bottom: 24px;
+        box-shadow: var(--shadow-sm);
+        transition: background-color 0.3s ease, box-shadow 0.3s ease, border-color 0.3s ease;
+      }
+      
+      .settings-section h2 {
+        font-size: 20px;
+        font-weight: 600;
+        color: var(--text-primary);
+        margin-bottom: 20px;
+        padding-bottom: 12px;
+        border-bottom: 1px solid var(--border-color);
+      }
+      
+      .setting-item {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 16px 0;
+        border-bottom: 1px solid var(--border-light);
+      }
+      
+      .setting-item:last-child {
+        border-bottom: none;
+      }
+      
+      .setting-label {
+        font-size: 14px;
+        font-weight: 500;
+        color: var(--text-secondary);
+      }
+      
+      .setting-description {
+        font-size: 12px;
+        color: var(--text-muted);
+        margin-top: 4px;
+      }
+      
+      .setting-path {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      
+      .setting-path-input {
+        background: var(--bg-tertiary);
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        padding: 8px 12px;
+        font-size: 12px;
+        color: var(--text-primary);
+        width: 280px;
+        cursor: pointer;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      
+      .setting-path-input:hover {
+        border-color: var(--accent-primary);
+      }
+      
+      .setting-select {
+        min-width: 200px;
+        padding: 8px 32px 8px 12px;
+        font-size: 13px;
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        background-color: var(--bg-tertiary);
+        color: var(--text-primary);
+        cursor: pointer;
+        appearance: none;
+        -webkit-appearance: none;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+        background-repeat: no-repeat;
+        background-position: right 10px center;
+        transition: border-color 0.2s;
+      }
+      .setting-select:hover {
+        border-color: var(--accent-primary);
+      }
+      .setting-select:focus {
+        outline: none;
+        border-color: var(--accent-primary);
+        box-shadow: 0 0 0 2px rgba(52, 152, 219, 0.15);
+      }
+      .font-preview {
+        font-size: 13px;
+        color: var(--text-muted);
+        margin-top: 6px;
+        padding: 8px 10px;
+        background: var(--bg-tertiary);
+        border-radius: 4px;
+        border: 1px solid var(--border-light);
+        line-height: 1.5;
+      }
+      .font-custom-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 8px;
+      }
+      .font-custom-input {
+        flex: 1;
+        padding: 6px 10px;
+        font-size: 12px;
+        border: 1px solid var(--border-color);
+        border-radius: 4px;
+        background: var(--bg-tertiary);
+        color: var(--text-primary);
+      }
+      .font-custom-input::placeholder { color: var(--text-muted); }
+      .font-custom-input:focus {
+        outline: none;
+        border-color: var(--accent-primary);
+      }
+      .font-custom-btn {
+        padding: 6px 12px;
+        font-size: 12px;
+        border: none;
+        border-radius: 4px;
+        background: var(--accent-primary);
+        color: white;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .font-custom-btn:hover { opacity: 0.9; }
+      .font-detect-count {
+        font-size: 11px;
+        color: var(--text-muted);
+        margin-top: 2px;
+      }
+
+      .setting-path-btn {
+        background: var(--accent-primary);
+        border: none;
+        border-radius: 6px;
+        padding: 8px 12px;
+        font-size: 12px;
+        color: white;
+        cursor: pointer;
+        transition: opacity 0.2s;
+      }
+      
+      .setting-path-btn:hover {
+        opacity: 0.9;
+      }
+      
+      .setting-stats {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        gap: 4px;
+      }
+      
+      .setting-stats-item {
+        font-size: 12px;
+        color: var(--text-muted);
+      }
+      
+      .migrate-modal {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        background: rgba(0, 0, 0, 0.5);
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        z-index: 1000;
+      }
+      
+      .migrate-modal-content {
+        background: var(--bg-secondary);
+        border-radius: 12px;
+        padding: 24px;
+        max-width: 400px;
+        width: 90%;
+        box-shadow: var(--shadow-lg);
+      }
+      
+      .migrate-modal-title {
+        font-size: 18px;
+        font-weight: 600;
+        color: var(--text-primary);
+        margin-bottom: 16px;
+      }
+      
+      .migrate-modal-text {
+        font-size: 14px;
+        color: var(--text-secondary);
+        margin-bottom: 24px;
+        line-height: 1.6;
+      }
+      
+      .migrate-modal-buttons {
+        display: flex;
+        justify-content: flex-end;
+        gap: 12px;
+      }
+      
+      .migrate-modal-btn {
+        padding: 10px 20px;
+        border-radius: 6px;
+        font-size: 14px;
+        cursor: pointer;
+        transition: background-color 0.2s, opacity 0.2s;
+      }
+      
+      .migrate-modal-btn-cancel {
+        background: var(--bg-tertiary);
+        border: 1px solid var(--border-color);
+        color: var(--text-secondary);
+      }
+      
+      .migrate-modal-btn-confirm {
+        background: var(--accent-primary);
+        border: none;
+        color: white;
+      }
+      
+      .migrate-modal-btn:hover {
+        opacity: 0.9;
+      }
+
+      /* ========== AI 模型管理（参考 langchain admin） ========== */
+      .ai-shell { display: flex; flex-direction: column; gap: 16px; width: 100%; }
+
+      .ai-panel {
+        background: var(--bg-tertiary);
+        border: 1px solid var(--border-color);
+        border-radius: 12px;
+        padding: 16px 18px;
+      }
+      .ai-panel-head {
+        display: flex; align-items: center; justify-content: space-between;
+        margin-bottom: 10px;
+      }
+      .ai-panel-head h3 {
+        margin: 0; font-size: 12px; font-weight: 600;
+        letter-spacing: 0.08em; text-transform: uppercase;
+        color: var(--text-muted);
+      }
+      .ai-panel-actions { display: flex; gap: 8px; }
+
+      /* 当前活跃链 */
+      .ai-chain-row {
+        display: flex; gap: 10px; overflow-x: auto; padding-bottom: 4px;
+      }
+      .ai-chain-item {
+        flex: 0 0 auto; min-width: 180px;
+        padding: 12px 14px;
+        border-radius: 10px;
+        border: 1px solid var(--border-color);
+        background: var(--bg-secondary);
+        transition: border-color 0.2s ease, box-shadow 0.2s ease;
+      }
+      .ai-chain-item.primary {
+        border-color: var(--accent-primary);
+        background: linear-gradient(135deg, color-mix(in srgb, var(--accent-primary) 14%, transparent), transparent);
+        box-shadow: 0 4px 18px color-mix(in srgb, var(--accent-primary) 22%, transparent);
+      }
+      .ai-chain-item.demoted {
+        border-color: #ef4444;
+        opacity: 0.85;
+      }
+      .ai-chain-item .role {
+        font-size: 11px; font-weight: 600; letter-spacing: 0.06em;
+        text-transform: uppercase; color: var(--text-muted);
+        margin-bottom: 2px;
+      }
+      .ai-chain-item.primary .role { color: var(--accent-primary); }
+      .ai-chain-item.demoted .role { color: #ef4444; }
+      .ai-chain-item .name { font-weight: 600; font-size: 14px; color: var(--text-primary); }
+      .ai-chain-item .model {
+        font-family: var(--font-mono);
+        font-size: 11px; color: var(--text-muted); margin-top: 2px;
+      }
+      .ai-chain-item .demote-tag {
+        margin-top: 6px; font-size: 10.5px; color: #ef4444; letter-spacing: 0.03em;
+      }
+      .ai-chain-arrow { display: flex; align-items: center; color: var(--text-muted); user-select: none; }
+      .ai-chain-empty { color: var(--text-muted); font-style: italic; font-size: 12.5px; padding: 4px 0; }
+
+      /* 统计概览 */
+      .ai-stat-tiles {
+        display: grid; gap: 10px;
+        grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      }
+      .ai-stat-tile {
+        padding: 12px 14px;
+        background: var(--bg-secondary);
+        border: 1px solid var(--border-color);
+        border-radius: 10px;
+      }
+      .ai-stat-tile .label {
+        font-size: 11px; color: var(--text-muted);
+        letter-spacing: 0.05em; text-transform: uppercase;
+        margin-bottom: 4px;
+      }
+      .ai-stat-tile .value {
+        font-size: 19px; font-weight: 700; color: var(--text-primary);
+        letter-spacing: -0.01em;
+      }
+      .ai-stat-tile .value small {
+        font-size: 12px; font-weight: 500; color: var(--text-muted); margin-left: 4px;
+      }
+      .ai-stat-tile.accent .value { color: var(--accent-primary); }
+      .ai-stat-tile.ok .value { color: #10b981; }
+
+      /* 模型卡片网格 */
+      .ai-grid {
+        display: grid; gap: 14px;
+        grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+      }
+      .ai-card {
+        padding: 16px;
+        background: var(--bg-tertiary);
+        border: 1px solid var(--border-color);
+        border-radius: 12px;
+        display: flex; flex-direction: column; gap: 10px;
+        transition: border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+      }
+      .ai-card:hover {
+        border-color: var(--accent-primary);
+        transform: translateY(-1px);
+        box-shadow: 0 4px 16px rgba(0,0,0,0.08);
+      }
+      .ai-card .top {
+        display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+      }
+      .ai-card .title {
+        font-size: 15px; font-weight: 600; color: var(--text-primary);
+      }
+      .ai-card .title small {
+        color: var(--text-muted); font-weight: 500; font-size: 11px; margin-left: 6px;
+      }
+      .ai-card .badges { display: flex; gap: 6px; flex-wrap: wrap; }
+      .ai-badge {
+        font-size: 10.5px; padding: 2px 9px; border-radius: 999px;
+        font-weight: 600; letter-spacing: 0.04em;
+        border: 1px solid var(--border-color);
+        background: var(--bg-secondary); color: var(--text-secondary);
+      }
+      .ai-badge.primary { background: var(--accent-primary); color: white; border-color: transparent; }
+      .ai-badge.backup { background: color-mix(in srgb, var(--accent-primary) 14%, transparent); color: var(--accent-primary); border-color: color-mix(in srgb, var(--accent-primary) 35%, transparent); }
+
+      .ai-card .kv {
+        display: grid; grid-template-columns: 70px 1fr; gap: 4px 10px;
+        font-size: 12px;
+      }
+      .ai-card .kv b { color: var(--text-muted); font-weight: 500; }
+      .ai-card .kv span {
+        font-family: var(--font-mono); color: var(--text-primary);
+        word-break: break-all;
+      }
+      .ai-card .note { color: var(--text-muted); font-size: 12px; font-style: italic; }
+
+      .ai-mini-stats {
+        display: flex; flex-wrap: wrap; gap: 6px;
+        font-size: 11px;
+      }
+      .ai-chip {
+        padding: 3px 8px; border-radius: 999px;
+        border: 1px solid var(--border-color);
+        background: var(--bg-secondary);
+        color: var(--text-muted);
+        white-space: nowrap;
+      }
+      .ai-chip.ok { color: #059669; border-color: rgba(16,185,129,0.35); background: rgba(16,185,129,0.08); }
+      .ai-chip.err { color: #dc2626; border-color: rgba(239,68,68,0.35); background: rgba(239,68,68,0.08); }
+      .ai-chip.idle { font-style: italic; }
+
+      .ai-card .actions {
+        display: flex; flex-wrap: wrap; gap: 6px;
+        padding-top: 8px; border-top: 1px dashed var(--border-color);
+      }
+
+      .ai-test-result {
+        font-size: 12px; padding: 6px 10px; border-radius: 8px; word-break: break-all;
+      }
+      .ai-test-result.loading { background: var(--bg-secondary); color: var(--text-muted); border: 1px solid var(--border-color); }
+      .ai-test-result.ok { background: rgba(16,185,129,0.08); color: #059669; border: 1px solid rgba(16,185,129,0.35); }
+      .ai-test-result.err { background: rgba(239,68,68,0.08); color: #dc2626; border: 1px solid rgba(239,68,68,0.35); }
+
+      /* 按钮 */
+      .ai-btn {
+        display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+        font-size: 12.5px; font-weight: 500;
+        padding: 7px 12px; border-radius: 7px;
+        border: 1px solid var(--border-color);
+        background: var(--bg-secondary);
+        color: var(--text-primary);
+        cursor: pointer;
+        transition: all 0.18s ease;
+        font-family: inherit;
+      }
+      .ai-btn:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--accent-primary); }
+      .ai-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+      .ai-btn.primary { background: var(--accent-primary); border-color: var(--accent-primary); color: white; }
+      .ai-btn.primary:hover:not(:disabled) { filter: brightness(0.94); }
+      .ai-btn.danger { color: #ef4444; border-color: rgba(239,68,68,0.35); background: rgba(239,68,68,0.06); }
+      .ai-btn.danger:hover:not(:disabled) { background: rgba(239,68,68,0.12); border-color: #ef4444; }
+      .ai-btn.sm { padding: 5px 9px; font-size: 11.5px; }
+
+      /* 空状态 */
+      .ai-empty {
+        text-align: center; padding: 36px 16px;
+        color: var(--text-muted); font-size: 13px;
+        background: var(--bg-secondary);
+        border: 1px dashed var(--border-color);
+        border-radius: 12px;
+      }
+      .ai-empty h4 { margin: 0 0 6px; color: var(--text-primary); font-size: 15px; font-weight: 600; }
+
+      /* 弹窗 */
+      .ai-modal-backdrop {
+        position: fixed; inset: 0; z-index: 1000;
+        background: rgba(0,0,0,0.45);
+        backdrop-filter: blur(4px);
+        display: flex; align-items: center; justify-content: center; padding: 24px;
+      }
+      .ai-modal {
+        width: 100%; max-width: 540px; max-height: 86vh; overflow-y: auto;
+        background: var(--bg-primary);
+        border: 1px solid var(--border-color);
+        border-radius: 14px;
+        box-shadow: 0 24px 56px rgba(0,0,0,0.25);
+        padding: 24px;
+      }
+      .ai-modal h3 { margin: 0 0 6px; font-size: 17px; color: var(--text-primary); }
+      .ai-modal .sub { margin: 0 0 18px; color: var(--text-muted); font-size: 12px; }
+      .ai-modal .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
+      .ai-modal .field label { font-size: 12px; color: var(--text-muted); font-weight: 500; }
+      .ai-modal .field .hint { font-size: 11px; color: var(--text-muted); }
+      .ai-modal input[type=text],
+      .ai-modal input[type=password],
+      .ai-modal input[type=number],
+      .ai-modal textarea {
+        width: 100%; padding: 9px 11px;
+        border: 1px solid var(--border-color); border-radius: 8px;
+        background: var(--bg-tertiary); color: var(--text-primary);
+        font-size: 13.5px; font-family: inherit;
+      }
+      .ai-modal input:focus, .ai-modal textarea:focus {
+        outline: none; border-color: var(--accent-primary);
+        box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-primary) 18%, transparent);
+      }
+      .ai-modal textarea { min-height: 60px; resize: vertical; }
+      .ai-modal .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+      .ai-modal .footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+      /* Toast */
+      .ai-toast-stack {
+        position: fixed; top: 18px; right: 18px; z-index: 1100;
+        display: flex; flex-direction: column; gap: 8px;
+        pointer-events: none;
+      }
+      .ai-toast {
+        padding: 10px 14px; border-radius: 10px;
+        background: var(--bg-primary); border: 1px solid var(--border-color);
+        font-size: 13px; color: var(--text-primary);
+        box-shadow: 0 8px 24px rgba(0,0,0,0.18);
+        min-width: 220px; max-width: 360px;
+        pointer-events: auto;
+        animation: aiToastIn 200ms cubic-bezier(0.34, 1.3, 0.64, 1);
+      }
+      .ai-toast.ok { border-left: 3px solid #10b981; }
+      .ai-toast.err { border-left: 3px solid #ef4444; }
+      .ai-toast.info { border-left: 3px solid var(--accent-primary); }
+      @keyframes aiToastIn {
+        from { opacity: 0; transform: translateX(20px); }
+        to { opacity: 1; transform: translateX(0); }
+      }
+
+      .ai-spin {
+        display: inline-block; width: 12px; height: 12px;
+        border-radius: 50%;
+        border: 2px solid var(--border-color);
+        border-top-color: var(--accent-primary);
+        animation: aiSpin 700ms linear infinite;
+      }
+      @keyframes aiSpin { to { transform: rotate(360deg); } }
+
+      /* 链编辑器 */
+      .ai-chain-editor .row {
+        display: flex; align-items: center; gap: 10px;
+        padding: 9px 12px; border-radius: 8px;
+        border: 1px solid var(--border-color);
+        background: var(--bg-tertiary);
+        margin-bottom: 8px;
+      }
+      .ai-chain-editor .row.primary { border-color: var(--accent-primary); }
+      .ai-chain-editor .row .name { flex: 1; font-weight: 500; font-size: 13px; }
+      .ai-chain-editor .row .model { font-size: 11px; color: var(--text-muted); font-family: var(--font-mono); }
+      .ai-chain-editor select {
+        padding: 6px 8px; font-size: 12px;
+        background: var(--bg-secondary); color: var(--text-primary);
+        border: 1px solid var(--border-color); border-radius: 6px;
+        min-width: 110px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="settings-content">
+      <div class="settings-section">
+        <h2>外观</h2>
+        <div class="setting-item">
+          <div>
+            <div class="setting-label">主题</div>
+            <div class="setting-description">切换应用的外观主题</div>
+          </div>
+          <label class="theme-toggle">
+            <input type="checkbox" id="theme-toggle" onchange="toggleTheme()">
+            <span class="theme-slider">
+              <div class="theme-icons">
+                <svg class="theme-icon sun" viewBox="0 0 24 24">
+                  <circle cx="12" cy="12" r="5"></circle>
+                  <line x1="12" y1="1" x2="12" y2="3"></line>
+                  <line x1="12" y1="21" x2="12" y2="23"></line>
+                  <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line>
+                  <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+                  <line x1="1" y1="12" x2="3" y2="12"></line>
+                  <line x1="21" y1="12" x2="23" y2="12"></line>
+                  <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line>
+                  <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+                </svg>
+                <svg class="theme-icon moon" viewBox="0 0 24 24">
+                  <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+                </svg>
+              </div>
+            </span>
+          </label>
+        </div>
+        <div class="setting-item" style="flex-direction: column; align-items: stretch; gap: 10px;">
+          <div style="display: flex; justify-content: space-between; align-items: center;">
+            <div>
+              <div class="setting-label">界面字体</div>
+              <div class="setting-description">用于菜单、按钮、标签等 UI 文字</div>
+            </div>
+            <select class="setting-select" id="font-sans-select" onchange="changeFontSans(this.value)"></select>
+          </div>
+          <div class="font-preview" id="sans-preview" style="font-family: var(--font-sans);">
+            ABCDEfghij 0123456789 你好世界
+          </div>
+          <div class="font-custom-row">
+            <input class="font-custom-input" id="custom-sans-input" placeholder="输入系统中已安装的字体名称…">
+            <button class="font-custom-btn" onclick="applyCustomSans()">应用</button>
+          </div>
+          <div class="font-detect-count" id="sans-detect-count"></div>
+        </div>
+        <div class="setting-item" style="flex-direction: column; align-items: stretch; gap: 10px;">
+          <div style="display: flex; justify-content: space-between; align-items: center;">
+            <div>
+              <div class="setting-label">等宽字体</div>
+              <div class="setting-description">用于代码、SQL、数据表格等场景</div>
+            </div>
+            <select class="setting-select" id="font-mono-select" onchange="changeFontMono(this.value)"></select>
+          </div>
+          <div class="font-preview" id="mono-preview" style="font-family: var(--font-mono);">
+            const x = { id: 42 }; // 0O 1lI {}[]
+          </div>
+          <div class="font-custom-row">
+            <input class="font-custom-input" id="custom-mono-input" placeholder="输入系统中已安装的等宽字体名称…">
+            <button class="font-custom-btn" onclick="applyCustomMono()">应用</button>
+          </div>
+          <div class="font-detect-count" id="mono-detect-count"></div>
+        </div>
+      </div>
+      
+      <div class="settings-section">
+        <h2>AI 模型</h2>
+        <div class="setting-item" style="flex-direction: column; align-items: stretch; gap: 0;">
+          <div class="ai-shell">
+            <div id="ai-root"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-section">
+        <h2>开发者调试</h2>
+        <div class="setting-item">
+          <div>
+            <div class="setting-label">允许切换 DevTools</div>
+            <div class="setting-description">开启后可使用 F12 或 Ctrl + Shift + I 切换 DevTools；默认关闭</div>
+          </div>
+          <label class="theme-toggle">
+            <input type="checkbox" id="devtools-shortcuts-toggle" onchange="toggleDevtoolsShortcuts()">
+            <span class="theme-slider"></span>
+          </label>
+        </div>
+      </div>
+      
+      <div class="settings-section">
+        <h2>数据存储</h2>
+        <div class="setting-item">
+          <div>
+            <div class="setting-label">配置存储目录</div>
+            <div class="setting-description">SQL 历史记录和字段配置的存储位置</div>
+          </div>
+          <div class="setting-path">
+            <input type="text" id="data-directory-input" class="setting-path-input" readonly onclick="selectDataDirectory()">
+            <button class="setting-path-btn" onclick="selectDataDirectory()">选择目录</button>
+          </div>
+        </div>
+        <div class="setting-item">
+          <div>
+            <div class="setting-label">存储统计</div>
+            <div class="setting-description">当前目录下的配置文件统计</div>
+          </div>
+          <div class="setting-stats" id="data-stats">
+            <span class="setting-stats-item">加载中...</span>
+          </div>
+        </div>
+      </div>
+      
+      <div class="settings-section">
+        <h2>关于</h2>
+        <div class="setting-item">
+          <div>
+            <div class="setting-label">版本</div>
+            <div class="setting-description">应用版本信息</div>
+          </div>
+          <span class="setting-value" style="color: var(--text-tertiary); font-size: 14px;">1.5.0</span>
+        </div>
+        <div class="setting-item">
+          <div>
+            <div class="setting-label">开发者</div>
+            <div class="setting-description">应用开发者信息</div>
+          </div>
+          <span class="setting-value" style="color: var(--text-tertiary); font-size: 14px;">Ian</span>
+        </div>
+      </div>
+    </div>
+    
+    <script src="js/theme-manager.js"></script>
+    <!--
+      设置页脚本已模块化，按顺序加载：
+        - tauri-api.js       Tauri API 封装
+        - appearance.js      主题 / 字体
+        - data-directory.js  数据存储目录与迁移弹窗
+        - backend-service.js 后端状态检测与重启
+        - devtools.js        DevTools 快捷键开关
+        - main.js            入口，统一初始化
+    -->
+    <script src="js/settings/tauri-api.js"></script>
+    <script src="js/settings/appearance.js"></script>
+    <script src="js/settings/data-directory.js"></script>
+    <script src="js/settings/devtools.js"></script>
+    <script src="js/settings/ai.js"></script>
+    <script src="js/settings/main.js"></script>
+  </body>
+</html>

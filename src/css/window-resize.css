@@ -1,0 +1,39 @@
+/* ==========================================================================
+ *  AI Go · 窗口边缘 resize 热区
+ *
+ *  背景：decorations: false 关掉了原生窗口装饰，OS 的边缘 resize 命中区
+ *        一起没了。需要前端铺 8 个透明热区替代：
+ *          - 4 条边（上/下/左/右）
+ *          - 4 个角（四个对角）
+ *        每个热区带合适的 cursor，mousedown 触发 Tauri startResizeDragging。
+ *
+ *  所有 class 使用 aigo-rs__ 前缀，独立作用域。
+ * ========================================================================== */
+
+.aigo-rs {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;           /* 容器不拦截事件 */
+  z-index: 2147483600;            /* 置顶，压住 iframe / modal 背后 */
+}
+
+.aigo-rs > * {
+  position: absolute;
+  pointer-events: auto;           /* 热区本身响应 */
+  background: transparent;
+}
+
+/* ---------- 四条边（中间段，避开角落区域） ---------- */
+.aigo-rs__t { top: 0;      left: 14px; right: 14px; height: 6px;  cursor: n-resize; }
+.aigo-rs__b { bottom: 0;   left: 14px; right: 14px; height: 6px;  cursor: s-resize; }
+.aigo-rs__l { top: 14px;   bottom: 14px; left: 0;   width: 6px;   cursor: w-resize; }
+.aigo-rs__r { top: 14px;   bottom: 14px; right: 0;  width: 6px;   cursor: e-resize; }
+
+/* ---------- 四个角（比边略宽，便于对角抓取） ---------- */
+.aigo-rs__tl { top: 0;    left: 0;    width: 14px; height: 14px; cursor: nw-resize; }
+.aigo-rs__tr { top: 0;    right: 0;   width: 14px; height: 14px; cursor: ne-resize; }
+.aigo-rs__bl { bottom: 0; left: 0;    width: 14px; height: 14px; cursor: sw-resize; }
+.aigo-rs__br { bottom: 0; right: 0;   width: 14px; height: 14px; cursor: se-resize; }
+
+/* ---------- 窗口最大化时禁用热区（无法 resize） ---------- */
+.aigo-rs.aigo-rs--disabled { display: none; }

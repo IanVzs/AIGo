@@ -1,0 +1,89 @@
+pub mod ai;
+pub mod ai_metrics;
+pub mod commands;
+pub mod database;
+pub mod probe_scheduler;
+pub mod utils;
+
+use commands::init_config;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    init_config();
+    crate::ai::init_ai();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            // 工具命令
+            utils::greet, 
+            utils::log_frontend_message,
+            utils::open_window_operations_menu,
+            
+            // 连接管理命令
+            commands::save_connection,
+            commands::get_connections,
+            commands::delete_connection,
+            commands::reconnect_connection,
+            
+            // 数据库操作命令
+            commands::get_databases,
+            commands::get_table_structure,
+            commands::get_table_data,
+            commands::execute_sql_query,
+            commands::add_redis_database,
+            commands::get_pg_tables,
+            commands::execute_sql_paged,
+            commands::generate_sql_from_nl,
+            
+            // 历史记录命令
+            commands::save_pinned_history,
+            commands::load_pinned_history,
+            commands::delete_pinned_history,
+            
+            // 字段配置命令
+            commands::save_fields_config,
+            commands::load_fields_config,
+            
+            // 配置目录命令
+            commands::get_data_directory,
+            commands::set_data_directory,
+            commands::migrate_data_files,
+            commands::get_data_files_info,
+            
+            // 接口测试数据命令
+            commands::save_api_test_data,
+            commands::load_api_test_data,
+            commands::delete_api_test_data,
+            
+            // 数据库连接配置命令
+            commands::save_db_connection_config,
+            commands::load_db_connection_configs,
+            commands::delete_db_connection_config,
+            
+            // HTTP请求命令（定义在 commands::http_send，供 generate_handler 生成桥接）
+            commands::http_send::send_http_request,
+
+            // AI / 模型管理命令
+            commands::ai::get_llm_profiles,
+            commands::ai::add_llm_profile,
+            commands::ai::update_llm_profile,
+            commands::ai::remove_llm_profile,
+            commands::ai::set_llm_primary,
+            commands::ai::set_llm_backups,
+            commands::ai::reload_llm_config,
+            commands::ai::test_llm_profile,
+            commands::ai::get_llm_metrics,
+            commands::ai::get_llm_recent_records,
+            commands::ai::reset_llm_metrics,
+            commands::ai::ai_chat,
+
+            // 数据库连接探活与轮询
+            commands::probe::start_probe_loop,
+            commands::probe::stop_probe_loop,
+            commands::probe::probe_connection_now,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error running tauri application");
+}

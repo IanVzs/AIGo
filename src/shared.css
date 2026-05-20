@@ -1,0 +1,418 @@
+/* 共享 CSS 文件 - 整合所有页面的通用样式 */
+
+/* ========== 字体 ========== */
+
+@font-face {
+  font-family: 'Inter';
+  src: url('fonts/inter-variable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Inter';
+  src: url('fonts/inter-variable-italic.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('fonts/JetBrainsMono-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('fonts/JetBrainsMono-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('fonts/JetBrainsMono-Italic.woff2') format('woff2');
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+/* ========== 主题变量定义 ========== */
+:root {
+  /* 浅色主题 */
+  --bg-primary: #f5f7fa;
+  --bg-secondary: #ffffff;
+  --bg-tertiary: #f8fafc;
+  --bg-hover: #f0f4f8;
+  --bg-active: #e6f0ff;
+  --bg-input: #ffffff;
+  --bg-processing: #f8fafc;
+  --border-color: #e2e8f0;
+  --border-light: #f1f5f9;
+  /* 略加深次级文字，减轻白底上发灰、发虚的感觉（仍保持层级） */
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-tertiary: #475569;
+  --text-muted: #64748b;
+  --text-light: #ffffff;
+  --accent-primary: #3498db;
+  --accent-secondary: #2980b9;
+  --accent-light: #e6f0ff;
+  --accent-shadow: rgba(52, 152, 219, 0.2);
+  --success-color: #10b981;
+  --success-bg: rgba(16, 185, 129, 0.1);
+  --warning-color: #fbbf24;
+  --warning-bg: rgba(251, 191, 36, 0.1);
+  --error-color: #ef4444;
+  --error-bg: rgba(239, 68, 68, 0.1);
+  --info-color: #3b82f6;
+  --info-bg: rgba(59, 130, 246, 0.1);
+  --shadow-sm: 0 0 10px rgba(0, 0, 0, 0.05);
+  --shadow-md: 0 0 20px rgba(0, 0, 0, 0.1);
+  --shadow-lg: 0 4px 12px rgba(0, 0, 0, 0.1);
+  --font-sans: 'Inter', system-ui, -apple-system, 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', 'Fira Code', 'Cascadia Code', 'Source Code Pro', ui-monospace, monospace;
+}
+
+/* 深色主题 */
+[data-theme="dark"] {
+  --bg-primary: #1a1a1a;
+  --bg-secondary: #2d2d2d;
+  --bg-tertiary: #3a3a3a;
+  --bg-hover: #404040;
+  --bg-active: #2a4365;
+  --bg-input: #020617;
+  --bg-processing: rgba(15, 23, 42, 0.5);
+  --border-color: #404040;
+  --border-light: #4a4a4a;
+  --text-primary: #ffffff;
+  --text-secondary: #e2e8f0;
+  --text-tertiary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --text-light: #ffffff;
+  --accent-primary: #60a5fa;
+  --accent-secondary: #3b82f6;
+  --accent-light: #2a4365;
+  --accent-shadow: rgba(96, 165, 250, 0.3);
+  --success-color: #34d399;
+  --success-bg: rgba(52, 211, 153, 0.1);
+  --warning-color: #f59e0b;
+  --warning-bg: rgba(245, 158, 11, 0.1);
+  --error-color: #ef4444;
+  --error-bg: rgba(239, 68, 68, 0.1);
+  --info-color: #3b82f6;
+  --info-bg: rgba(59, 130, 246, 0.1);
+  --shadow-sm: 0 0 10px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 0 20px rgba(0, 0, 0, 0.4);
+  --shadow-lg: 0 4px 12px rgba(0, 0, 0, 0.4);
+}
+
+/* 全局重置样式 */
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  font-family: var(--font-sans);
+  height: 100vh;
+  overflow: hidden;
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  transition: background-color 0.25s ease, color 0.2s ease;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+/* 通用的状态样式 */
+.status {
+  font-size: 12px;
+  padding: 8px 12px;
+  margin-top: 10px;
+  border-radius: 4px;
+  text-align: center;
+  background-color: var(--bg-tertiary);
+}
+
+.status.online {
+  color: var(--success-color);
+  background-color: var(--success-bg);
+}
+
+.status.offline {
+  color: var(--warning-color);
+  background-color: var(--warning-bg);
+}
+
+.status.error {
+  color: var(--error-color);
+  background-color: var(--error-bg);
+}
+
+.status.warning {
+  color: var(--warning-color);
+  background-color: var(--warning-bg);
+}
+
+.status.restarting {
+  color: var(--info-color);
+  background-color: var(--info-bg);
+}
+
+/* 通用的固定状态栏样式 */
+.status.fixed {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  padding: 10px;
+  text-align: center;
+  z-index: 1000;
+  transition: opacity 0.3s ease, transform 0.3s ease, background-color 0.3s ease, color 0.3s ease;
+  font-size: 14px;
+  font-weight: 500;
+  border-bottom: 1px solid var(--border-color);
+}
+
+/* 隐藏状态 */
+.status.hidden {
+  opacity: 0;
+  transform: translateY(-100%);
+  pointer-events: none;
+}
+
+/* 通用的按钮样式 */
+.btn {
+  padding: 8px 16px;
+  border-radius: 6px;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.3s ease, color 0.3s ease, transform 0.3s ease, box-shadow 0.3s ease, border-color 0.3s ease;
+  border: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.btn-primary {
+  background-color: var(--accent-primary);
+  color: var(--text-light);
+}
+
+.btn-primary:hover {
+  background-color: var(--accent-secondary);
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px var(--accent-shadow);
+}
+
+.btn-secondary {
+  background-color: var(--bg-secondary);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-color);
+}
+
+.btn-secondary:hover {
+  background-color: var(--bg-tertiary);
+  border-color: var(--border-light);
+}
+
+/* 通用的输入框样式 */
+textarea, input {
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  padding: 10px;
+  border-radius: 4px;
+  transition: border-color 0.3s ease, box-shadow 0.3s ease, background-color 0.3s ease;
+}
+
+textarea:focus, input:focus {
+  outline: none;
+  border-color: var(--accent-primary);
+  box-shadow: 0 0 0 3px rgba(52, 152, 219, 0.1);
+}
+
+/* 通用的滚动条样式 */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg-secondary);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--text-muted);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-tertiary);
+}
+
+/* 通用的主题切换开关样式 */
+.theme-toggle {
+  position: relative;
+  display: inline-block;
+  width: 56px;
+  height: 30px;
+}
+
+.theme-toggle input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.theme-slider {
+  position: absolute;
+  cursor: pointer;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: var(--bg-tertiary);
+  border: 1px solid var(--border-color);
+  transition: .4s;
+  border-radius: 30px;
+}
+
+.theme-slider:before {
+  position: absolute;
+  content: "";
+  height: 20px;
+  width: 20px;
+  left: 4px;
+  bottom: 4px;
+  background-color: var(--text-primary);
+  transition: .4s;
+  border-radius: 50%;
+}
+
+input:checked + .theme-slider {
+  background-color: var(--accent-light);
+  border-color: var(--accent-primary);
+}
+
+input:checked + .theme-slider:before {
+  transform: translateX(26px);
+  background-color: var(--accent-primary);
+}
+
+/* 通用的主题图标样式 */
+.theme-icons {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px;
+}
+
+.theme-icon {
+  width: 16px;
+  height: 16px;
+  stroke: var(--text-tertiary);
+  fill: none;
+  stroke-width: 2;
+}
+
+input:checked + .theme-slider .theme-icon.sun {
+  stroke: var(--text-muted);
+}
+
+input:checked + .theme-slider .theme-icon.moon {
+  stroke: var(--accent-primary);
+}
+
+/* ========== 全局表单控件主题适配 ==========
+ * 浏览器对 <select> 的 popup 样式控制有限——Linux WebKit / GTK 里
+ * <option> 文本默认沿用系统调色板，深色主题下会出现白底白字。
+ * 用 color-scheme 让 UA 跟随主题挑选 popup 调色板，并显式给
+ * select / option 设 color + background-color 保证 fallback。
+ */
+:root {
+  color-scheme: light;
+}
+body[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+select,
+.form-select {
+  color: var(--text-primary);
+  background-color: var(--bg-input, var(--bg-primary));
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  padding: 0 8px;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+select:focus,
+.form-select:focus {
+  border-color: var(--accent-primary);
+}
+select:disabled,
+.form-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* 下拉打开后的 popup 项：显式上色覆盖 UA 默认 */
+select option,
+.form-select option {
+  color: var(--text-primary);
+  background-color: var(--bg-secondary);
+}
+select option:checked,
+.form-select option:checked {
+  color: var(--text-primary);
+  background-color: var(--bg-active);
+}
+
+/* 文本/数字 输入框也顺便统一一下主题色（多页面通用） */
+input[type="text"],
+input[type="number"],
+input[type="search"],
+input[type="email"],
+input[type="password"],
+input[type="url"],
+textarea {
+  color: var(--text-primary);
+  background-color: var(--bg-input, var(--bg-primary));
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  outline: none;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+input[type="text"]:focus,
+input[type="number"]:focus,
+input[type="search"]:focus,
+input[type="email"]:focus,
+input[type="password"]:focus,
+input[type="url"]:focus,
+textarea:focus {
+  border-color: var(--accent-primary);
+}
+input::placeholder,
+textarea::placeholder {
+  color: var(--text-tertiary);
+}

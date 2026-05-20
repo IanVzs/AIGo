@@ -1,0 +1,38 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Dependencies
+node_modules
+package-lock.json
+
+# Build outputs
+dist
+dist-ssr
+*.local
+
+# 图标：仓库只保留 src/assets/app-icon-1024.png；其余由 npm run icons 生成（见 scripts/）
+src/assets/app-icon.png
+src-tauri/icons/
+
+# Tauri local config (use tauri.conf.json.template as starting point)
+src-tauri/tauri.conf.json
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+.aider*
+
+src-tauri/tauri.conf.json

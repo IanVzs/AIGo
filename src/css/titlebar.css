@@ -1,0 +1,124 @@
+/* ==========================================================================
+ *  AI Go · 应用自绘标题栏样式（28px）
+ *  依赖：shared.css 中的 --bg-secondary / --bg-hover / --border-color /
+ *        --text-primary / --text-secondary / --text-tertiary / --font-sans
+ * ========================================================================== */
+
+.aigo-tb {
+  display: flex;
+  align-items: stretch;
+  height: 28px;
+  min-height: 28px;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border-color);
+  user-select: none;
+  -webkit-user-select: none;
+  font-family: var(--font-sans, system-ui, -apple-system, "Segoe UI", sans-serif);
+  flex: 0 0 auto;
+  transition: opacity 0.15s ease;
+}
+
+/* 失焦：整体变灰，保持与 VS Code 类似的弱化效果 */
+.aigo-tb.aigo-tb--inactive {
+  opacity: 0.72;
+}
+.aigo-tb.aigo-tb--inactive .aigo-tb__title {
+  color: var(--text-tertiary);
+}
+
+/* ---------- 左侧：logo + 应用名 ---------- */
+.aigo-tb__brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 10px;
+  -webkit-app-region: no-drag;
+  flex: 0 0 auto;
+}
+
+.aigo-tb__logo {
+  width: 16px;
+  height: 16px;
+  display: block;
+  pointer-events: none;
+  border-radius: 4px;
+}
+
+.aigo-tb__title {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+/* ---------- 中部：拖拽区 ---------- */
+.aigo-tb__drag {
+  flex: 1 1 auto;
+  -webkit-app-region: drag;
+  height: 100%;
+}
+
+/* ---------- 右侧：窗口按钮 ---------- */
+.aigo-tb__ctrls {
+  display: flex;
+  -webkit-app-region: no-drag;
+  flex: 0 0 auto;
+}
+
+.aigo-tb__btn {
+  width: 40px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.aigo-tb__btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.aigo-tb__btn:active {
+  filter: brightness(0.88);
+}
+
+.aigo-tb__btn--close:hover {
+  background: #e81123;
+  color: #ffffff;
+}
+
+.aigo-tb__btn svg {
+  width: 11px;
+  height: 11px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.2;
+  stroke-linecap: square;
+}
+
+/* ==========================================================================
+ *  平台差异适配
+ *
+ *  - Linux / Windows：使用自绘的 min/max/close 按钮（默认）
+ *  - macOS：window 用 titleBarStyle:"Overlay" + hiddenTitle:true，
+ *           原生 traffic lights (关闭/最小化/最大化) 叠在左上角。
+ *           此时需要：
+ *             a) 给 brand 留出 traffic lights 宽度（约 78px）
+ *             b) 隐藏我们自己的右侧按钮，避免重复
+ * ========================================================================== */
+
+.aigo-tb[data-platform="macos"] .aigo-tb__brand {
+  padding-left: 78px;
+}
+
+.aigo-tb[data-platform="macos"] .aigo-tb__ctrls {
+  display: none;
+}
