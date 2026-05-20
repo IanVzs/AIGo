@@ -200,13 +200,21 @@ pub async fn get_databases(
 
         let db_count: i64 = redis_conn.get("config:databases").unwrap_or(16);
 
-        // 用有界 SCAN 代替 KEYS db{i}:*，避免阻塞线上 Redis。
-        // 上限 50_000 个 key/前缀：撞到 → 标记存在；扫完无匹配 → 视为空。
-        let database_infos = crate::database::probe::redis_enumerate_virtual_dbs(
+        // 用单遍 SCAN 枚举存在数据的 dbN: 前缀（旧实现按 15 个前缀分别扫，
+        // 远端 Redis 上 RTT 大时能拖到 30s+）。
+        let mut database_infos = crate::database::probe::redis_enumerate_virtual_dbs(
             &mut redis_conn,
             db_count,
             50_000,
         );
+
+        // 合并用户主动声明的虚拟 db（即便里面还没写过数据也要保留在树里）。
+        for declared in crate::database::redis_namespaces::declared_for(&connection_id) {
+            if !database_infos.iter().any(|d| d.name == declared) {
+                database_infos.push(DatabaseInfo { name: declared, tables: vec![] });
+            }
+        }
+        database_infos.sort_by(|a, b| a.name.cmp(&b.name));
 
         // 刷新探活路径用的缓存（探活只 PING，靠这份快照渲染树）。
         crate::database::probe::cache_databases(&connection_id, database_infos.clone());
@@ -1237,16 +1245,52 @@ fn execute_redis_command(
 
 #[tauri::command]
 pub async fn add_redis_database(connection_id: String, db_name: String) -> Result<String, String> {
-    log!("添加 Redis 数据库: connection_id={}, db_name={}", connection_id, db_name);
-    
+    log!("添加 Redis 虚拟数据库: connection_id={}, db_name={}", connection_id, db_name);
+
     let conn = ConnectionManager::get_connection(&connection_id)?;
     if conn.db_type != "redis" {
         return Err("只有 Redis 连接支持此操作".to_string());
     }
-    
-    let _client = ConnectionManager::get_or_create_redis_client(&connection_id)?;
-    
-    Ok(format!("数据库 {} 已添加", db_name))
+
+    // 持久化用户声明（解决"建空库 → 刷新就消失 → 没法操作"的死循环）
+    crate::database::redis_namespaces::declare(&connection_id, &db_name)?;
+
+    // 顺手刷新探活用的快照缓存：把新库立刻加到树里，不必等下一次 get_databases
+    let trimmed = db_name.trim().to_string();
+    let mut current = crate::database::probe::cached_databases(&connection_id)
+        .unwrap_or_else(|| vec![DatabaseInfo {
+            name: "db0".to_string(),
+            tables: vec![],
+        }]);
+    if !current.iter().any(|d| d.name == trimmed) {
+        current.push(DatabaseInfo { name: trimmed.clone(), tables: vec![] });
+        current.sort_by(|a, b| a.name.cmp(&b.name));
+        crate::database::probe::cache_databases(&connection_id, current);
+    }
+
+    Ok(format!("数据库 {} 已添加", trimmed))
+}
+
+#[tauri::command]
+pub async fn remove_redis_database(
+    connection_id: String,
+    db_name: String,
+) -> Result<(), String> {
+    log!("移除 Redis 虚拟数据库声明: connection_id={}, db_name={}", connection_id, db_name);
+
+    let conn = ConnectionManager::get_connection(&connection_id)?;
+    if conn.db_type != "redis" {
+        return Err("只有 Redis 连接支持此操作".to_string());
+    }
+
+    crate::database::redis_namespaces::undeclare(&connection_id, &db_name)?;
+
+    // 同步把这条从快照里拿掉
+    if let Some(mut current) = crate::database::probe::cached_databases(&connection_id) {
+        current.retain(|d| d.name != db_name);
+        crate::database::probe::cache_databases(&connection_id, current);
+    }
+    Ok(())
 }
 
 fn parse_mysql_type(type_str: &str) -> (String, String) {

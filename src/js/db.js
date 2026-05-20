@@ -1369,6 +1369,20 @@ function showDatabaseContextMenu(e, connectionId, dbType, dbName, databaseItem, 
     padding: 4px 0;
     min-width: 160px;
   `;
+  // Redis 的库不像 MySQL/PG 那样真实存在；这里允许用户「移除虚拟数据库声明」，
+  // 只清掉树里的展示项，不动 Redis 实际数据。
+  const removeItem = dbType === 'redis' && dbName !== 'db0'
+    ? `
+      <div class="menu-divider"></div>
+      <div class="menu-item danger" data-action="remove-virtual-db" title="仅从树里移除该虚拟数据库展示，不删除 Redis 中的任何 key">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <polyline points="3 6 5 6 21 6"></polyline>
+          <path d="M19 6l-2 14a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2L5 6"></path>
+        </svg>
+        移除虚拟数据库
+      </div>
+    `
+    : '';
   menu.innerHTML = `
     <div class="menu-item" data-action="refresh-tables" title="重新拉取该库下的表列表">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -1379,6 +1393,7 @@ function showDatabaseContextMenu(e, connectionId, dbType, dbName, databaseItem, 
       </svg>
       刷新表列表
     </div>
+    ${removeItem}
   `;
   menu.querySelectorAll('.menu-item').forEach(item => {
     item.style.cssText = 'padding: 8px 12px; cursor: pointer; display: flex; align-items: center; gap: 8px; font-size: 13px;';
@@ -1419,6 +1434,25 @@ function showDatabaseContextMenu(e, connectionId, dbType, dbName, databaseItem, 
     } catch (err) {
       tableList.innerHTML = '<div class="tree-error-row">刷新失败: ' + escapeHtml(String(err)) + '</div>';
       showDbToast('刷新失败：' + String(err));
+    }
+  });
+
+  menu.querySelector('[data-action="remove-virtual-db"]')?.addEventListener('click', async function() {
+    menu.remove();
+    if (!confirm(`确定从树里移除「${dbName}」？\n该操作不会删除 Redis 中的任何 key，只是停止在树里展示这个虚拟数据库。`)) {
+      return;
+    }
+    try {
+      const { invoke } = getTauriApi();
+      await invoke('remove_redis_database', { connectionId: connectionId, dbName: dbName });
+      // 直接把节点从 DOM 摘掉，避免还得重拉一次
+      databaseItem.remove();
+      // 同步更新本地缓存，下次展开不会再出现
+      const cached = loadedDatabasesCache.get(connectionId) || [];
+      loadedDatabasesCache.set(connectionId, cached.filter(d => d.name !== dbName));
+      showDbToast(`已移除「${dbName}」`);
+    } catch (err) {
+      showDbToast('移除失败: ' + String(err));
     }
   });
 

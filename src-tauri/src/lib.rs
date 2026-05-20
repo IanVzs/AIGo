@@ -33,6 +33,7 @@ pub fn run() {
             commands::get_table_data,
             commands::execute_sql_query,
             commands::add_redis_database,
+            commands::remove_redis_database,
             commands::get_pg_tables,
             commands::execute_sql_paged,
             commands::generate_sql_from_nl,

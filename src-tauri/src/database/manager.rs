@@ -97,8 +97,9 @@ impl ConnectionManager {
             redis_clients.remove(connection_id);
             let mut pg_pools = Self::get_pg_pools_map().lock().unwrap();
             pg_pools.retain(|k, _| !k.starts_with(&format!("{}|", connection_id)));
-            // 同步清掉 Redis 虚拟 db 快照，避免下次添加同名连接时拿到旧数据。
+            // 同步清掉 Redis 虚拟 db 快照与用户声明，避免下次添加同名连接时拿到旧数据。
             crate::database::probe::clear_cached_databases(connection_id);
+            crate::database::redis_namespaces::clear_connection(connection_id);
             Ok(format!("连接 {} 已断开", conn.name))
         } else {
             Err("连接不存在".to_string())
