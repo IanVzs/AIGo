@@ -1582,7 +1582,9 @@ function showConnectionContextMenu(e, conn) {
       connectionItem.classList.add('expanded');
       expandedConnectionIds.add(conn.id);
     }
-    databaseList.innerHTML = '<div class="tree-loading-row"><span class="db-spinner db-spinner--sm"></span> 正在刷新数据库列表...</div>';
+    // 注意：先清空，loadDatabases 自己会 append 一个临时 loading 行并在结束时移除；
+    // 如果这里再塞一个 spinner，loadDatabases 不会替我们清理，结果就是永远转圈。
+    databaseList.innerHTML = '';
     try {
       await loadDatabases(conn.id, databaseList, conn.db_type);
       showDbToast('已刷新');
