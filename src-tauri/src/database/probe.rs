@@ -49,61 +49,82 @@ pub fn clear_cached_databases(connection_id: &str) {
 
 /// 用 `SCAN` 有界地枚举哪些虚拟 db 前缀（约定 `dbN:`）下存在 key。
 ///
-/// 对每个候选前缀，**最多扫描 `max_keys` 个 key**——这是项目级的折中：
-/// - 真实数据通常分布广泛，一般几百个 key 内就能撞到目标前缀；
-/// - 即便撞不到、把所有 batch 都跑完，`SCAN` 也是**非阻塞**的（Redis 在
-///   batch 之间可以服务其它客户端），不会像 `KEYS` 那样卡死服务；
-/// - 给一个上限避免极端情况下扫满整个亿级 keyspace。
+/// 关键点：
+/// - **整个 keyspace 只走一遍**，每个 batch 拿到的 key 客户端就地解析
+///   `dbN:` 前缀，把见到的 N 都收下；不再像旧实现那样按 15 个前缀分 15 轮扫，
+///   远端 Redis 上 RTT 数十毫秒时旧逻辑会拖到 30 秒+。
+/// - 总预算 `max_keys`，到了就停（防止极端 keyspace 拖死）。
+/// - **快速退出**：扫了一定量 key 但完全没见过 `dbN:` 前缀，说明该 Redis
+///   不用这个命名约定，直接返回 `[db0]`，不再浪费时间。
+/// - SCAN 本身非阻塞，每 batch 之间 Redis 可服务其它客户端。
 pub fn redis_enumerate_virtual_dbs(
     conn: &mut redis::Connection,
     db_count: i64,
     max_keys: u64,
 ) -> Vec<DatabaseInfo> {
-    let mut databases = vec![DatabaseInfo {
-        name: "db0".to_string(),
-        tables: vec![],
-    }];
+    use std::collections::BTreeSet;
 
-    let batch_count: u64 = 1000;
-    let max_batches = max_keys.div_ceil(batch_count).max(1);
+    const BATCH_COUNT: u64 = 1000;
+    const EARLY_EXIT_THRESHOLD: u64 = 5_000;
 
-    for i in 1..db_count {
-        let pattern = format!("db{}:*", i);
-        let mut cursor: u64 = 0;
-        let mut found = false;
+    let max_db = db_count.max(1);
+    let mut found: BTreeSet<i64> = BTreeSet::new();
+    found.insert(0);
 
-        for _ in 0..max_batches {
-            let scan: Result<(u64, Vec<String>), _> = redis::cmd("SCAN")
-                .arg(cursor)
-                .arg("MATCH")
-                .arg(&pattern)
-                .arg("COUNT")
-                .arg(batch_count)
-                .query(conn);
+    let mut cursor: u64 = 0;
+    let mut scanned: u64 = 0;
 
-            let (next_cursor, keys) = match scan {
-                Ok(v) => v,
-                Err(_) => break,
-            };
-            if !keys.is_empty() {
-                found = true;
-                break;
-            }
-            if next_cursor == 0 {
-                break;
-            }
-            cursor = next_cursor;
+    loop {
+        if scanned >= max_keys {
+            break;
         }
 
-        if found {
-            databases.push(DatabaseInfo {
-                name: format!("db{}", i),
-                tables: vec![],
-            });
+        let scan: Result<(u64, Vec<String>), _> = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("COUNT")
+            .arg(BATCH_COUNT)
+            .query(conn);
+
+        let (next_cursor, keys) = match scan {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+
+        scanned += keys.len() as u64;
+        for k in &keys {
+            if let Some(rest) = k.strip_prefix("db") {
+                if let Some(colon) = rest.find(':') {
+                    if let Ok(n) = rest[..colon].parse::<i64>() {
+                        if n >= 1 && n < max_db {
+                            found.insert(n);
+                        }
+                    }
+                }
+            }
         }
+
+        // 早停 #1：候选 db 全找齐
+        if (found.len() as i64) >= max_db {
+            break;
+        }
+        // 早停 #2：扫到一定量都没见过 dbN: —— 该 Redis 多半不用此约定，
+        // 没必要再花时间扫剩下的 keyspace
+        if scanned >= EARLY_EXIT_THRESHOLD && found.len() == 1 {
+            break;
+        }
+        if next_cursor == 0 {
+            break;
+        }
+        cursor = next_cursor;
     }
 
-    databases
+    found
+        .into_iter()
+        .map(|n| DatabaseInfo {
+            name: format!("db{}", n),
+            tables: vec![],
+        })
+        .collect()
 }
 
 /// 探活的最终结果。
