@@ -104,12 +104,10 @@ aigo 不是又一个 Electron 套壳的工具站。
 
 ## 截图
 
-> 截图待补。建议放置：
->
-> - 主页 / 工具集页（深色主题）
-> - 数据库浏览 + SQL 编辑器
-> - 设置页 → AI 模型卡片
-> - AI 聊天页
+<div align="center">
+<img src="screenshot/db-browser.png" alt="aigo 数据库浏览界面" width="100%" />
+<sub>数据库浏览：左侧连接树 · 上方多 Tab · GUI 查询构建器 · SQL 编辑器 · SQL 历史/收藏弹层 · 表格数据</sub>
+</div>
 
 ---
 
