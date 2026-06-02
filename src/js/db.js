@@ -69,6 +69,13 @@ function getConnectionById(connectionId) {
   return connectionsData.find(c => c.id === connectionId);
 }
 
+function isSameTableContext(tab, connectionId, dbName, tableName) {
+  return tab
+    && String(tab.connectionId) === String(connectionId)
+    && tab.dbName === dbName
+    && tab.tableName === tableName;
+}
+
 // ====== 数据库心跳与自动重连前端逻辑 ======
 
 /** 当前被后端判定为 dead 的连接 id 集合 */
@@ -1112,6 +1119,8 @@ function renderCachedDatabases(connectionId, container, dbType) {
 function createDatabaseItem(db, connectionId, dbType) {
   const databaseItem = document.createElement('div');
   databaseItem.className = 'database-item';
+  databaseItem.dataset.connectionId = String(connectionId);
+  databaseItem.dataset.dbName = db.name;
   databaseItem.dataset.dbType = dbType;
   
   const databaseHeader = document.createElement('div');
@@ -1186,6 +1195,9 @@ function createDatabaseItem(db, connectionId, dbType) {
 function appendTableItem(tableList, connectionId, dbName, tableName) {
   const tableItem = document.createElement('div');
   tableItem.className = 'table-item';
+  tableItem.dataset.connectionId = String(connectionId);
+  tableItem.dataset.dbName = dbName;
+  tableItem.dataset.tableName = tableName;
   tableItem.innerHTML = `
     <svg class="table-icon" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
       <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
@@ -1883,13 +1895,23 @@ function syncSidebarSelection(tab) {
   document.querySelectorAll('.table-item.selected').forEach(item => {
     item.classList.remove('selected');
   });
+
+  if (!tab || tab.connectionId == null || !tab.dbName || !tab.tableName) {
+    return;
+  }
   
   const tableItems = document.querySelectorAll('.table-item');
   for (const tableItem of tableItems) {
-    const tableName = tableItem.querySelector('.table-name').textContent;
-    if (tableName === tab.tableName) {
+    if (isSameTableContext(tab, tableItem.dataset.connectionId, tableItem.dataset.dbName, tableItem.dataset.tableName)) {
       tableItem.classList.add('selected');
       
+      const connectionItem = tableItem.closest('.connection-item');
+      if (connectionItem && !connectionItem.classList.contains('expanded')) {
+        connectionItem.classList.add('expanded');
+        connectionItem.querySelector('.connection-header')?.classList.add('expanded');
+        expandedConnectionIds.add(tab.connectionId);
+      }
+
       const databaseItem = tableItem.closest('.database-item');
       if (databaseItem && !databaseItem.classList.contains('expanded')) {
         databaseItem.classList.add('expanded');
@@ -1961,7 +1983,7 @@ function showTableContextMenu(e, connectionId, dbName, tableName) {
           break;
         case 'refresh':
           const activeTab = tabs.find(t => t.id === activeTabId);
-          if (activeTab && activeTab.tableName === tableName) {
+          if (isSameTableContext(activeTab, connectionId, dbName, tableName)) {
             if (activeTab.type === 'data') {
               loadTableData(connectionId, dbName, tableName, activeTabId);
             } else {
