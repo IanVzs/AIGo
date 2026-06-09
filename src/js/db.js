@@ -498,6 +498,9 @@ window.addEventListener('load', function() {
   initTabs();
   initConnectionModal();
   initDisconnectModal();
+  initSideTabs();
+  initDbSearch();
+  initSnippets();
   loadConnections();
   initProbeLoop();
 });
@@ -796,6 +799,7 @@ function initResizer() {
     
     if (newWidth >= minWidth && newWidth <= maxWidth) {
       connectionPanel.style.width = newWidth + 'px';
+      updateTabNavScroll();
     }
   });
   
@@ -814,8 +818,12 @@ let activeTabId = null;
 
 function initTabs() {
   const tabNav = document.getElementById('tabNav');
-  
+
+  // 拖拽刚结束时抑制随之而来的 click，避免误触发激活/关闭
+  let suppressNextClick = false;
+
   tabNav.addEventListener('click', function(e) {
+    if (suppressNextClick) { suppressNextClick = false; return; }
     const tabItem = e.target.closest('.tab-item');
     if (tabItem && !e.target.closest('.close-tab')) {
       const tabId = tabItem.getAttribute('data-tab-id');
@@ -847,53 +855,66 @@ function initTabs() {
     }
   });
 
-  // 拖拽排序：像浏览器标签一样自由调整顺序
-  let draggingTabId = null;
+  // 拖拽排序：用指针事件自己实现，避免原生 DnD 的拖影与「拖着拖着选中文字」问题
+  let drag = null;
+  const DRAG_THRESHOLD = 5;
 
-  tabNav.addEventListener('dragstart', function(e) {
+  tabNav.addEventListener('pointerdown', function(e) {
+    if (e.button !== 0) return; // 仅左键
     const tabItem = e.target.closest('.tab-item');
-    if (!tabItem) return;
-    draggingTabId = tabItem.getAttribute('data-tab-id');
-    // 抓起的标签同时被激活，符合浏览器交互习惯
-    activateTab(draggingTabId);
-    tabItem.classList.add('dragging');
-    if (e.dataTransfer) {
-      e.dataTransfer.effectAllowed = 'move';
-      // 部分引擎要求必须 setData 才能正常触发拖拽
-      try { e.dataTransfer.setData('text/plain', draggingTabId); } catch (_) { /* ignore */ }
+    if (!tabItem || e.target.closest('.close-tab')) return;
+    drag = {
+      el: tabItem,
+      tabId: tabItem.getAttribute('data-tab-id'),
+      startX: e.clientX,
+      pointerId: e.pointerId,
+      active: false,
+    };
+  });
+
+  tabNav.addEventListener('pointermove', function(e) {
+    if (!drag) return;
+    if (!drag.active) {
+      // 超过阈值才真正进入拖拽，保证普通点击不受影响
+      if (Math.abs(e.clientX - drag.startX) < DRAG_THRESHOLD) return;
+      drag.active = true;
+      drag.el.classList.add('dragging');
+      activateTab(drag.tabId); // 抓起即激活，符合浏览器习惯
+      document.body.classList.add('tab-dragging');
+      try { tabNav.setPointerCapture(drag.pointerId); } catch (_) { /* ignore */ }
     }
-  });
-
-  tabNav.addEventListener('dragover', function(e) {
-    const dragging = tabNav.querySelector('.tab-item.dragging');
-    if (!dragging) return;
-    e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-    const target = e.target.closest('.tab-item');
-    if (!target || target === dragging) return;
-    // 按光标落在目标标签的左右半区决定插到前面还是后面
-    const rect = target.getBoundingClientRect();
-    const after = e.clientX > rect.left + rect.width / 2;
-    if (after) {
-      target.after(dragging);
-    } else {
-      target.before(dragging);
+    // 按指针位置在其它标签之间实时插入
+    const others = Array.from(tabNav.querySelectorAll('.tab-item:not(.dragging)'));
+    let inserted = false;
+    for (const sib of others) {
+      const rect = sib.getBoundingClientRect();
+      if (e.clientX < rect.left + rect.width / 2) {
+        tabNav.insertBefore(drag.el, sib);
+        inserted = true;
+        break;
+      }
     }
+    if (!inserted) tabNav.appendChild(drag.el);
   });
 
-  tabNav.addEventListener('drop', function(e) {
-    if (!draggingTabId) return;
-    e.preventDefault();
-    syncTabsOrderFromDom();
-  });
+  const endTabDrag = function() {
+    if (!drag) return;
+    if (drag.active) {
+      drag.el.classList.remove('dragging');
+      document.body.classList.remove('tab-dragging');
+      try { tabNav.releasePointerCapture(drag.pointerId); } catch (_) { /* ignore */ }
+      syncTabsOrderFromDom();
+      // 抑制本次拖拽收尾时浏览器补发的 click
+      suppressNextClick = true;
+      setTimeout(function() { suppressNextClick = false; }, 0);
+    }
+    drag = null;
+  };
+  tabNav.addEventListener('pointerup', endTabDrag);
+  tabNav.addEventListener('pointercancel', endTabDrag);
 
-  tabNav.addEventListener('dragend', function() {
-    const dragging = tabNav.querySelector('.tab-item.dragging');
-    if (dragging) dragging.classList.remove('dragging');
-    // 兜底：未触发 drop 也按当前 DOM 顺序同步一次
-    syncTabsOrderFromDom();
-    draggingTabId = null;
-  });
+  // 窗口/面板尺寸变化时重新判断是否需要横向滚动条
+  window.addEventListener('resize', updateTabNavScroll);
 }
 
 /** 把 tabs 数组顺序同步成标签栏 DOM 的可见顺序（拖拽排序后调用） */
@@ -903,6 +924,635 @@ function syncTabsOrderFromDom() {
   const order = Array.from(tabNav.querySelectorAll('.tab-item'))
     .map(el => el.getAttribute('data-tab-id'));
   tabs.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+}
+
+/**
+ * 标签溢出检测：仅在标签横向溢出时给 .tab-nav 加 has-x-scroll，
+ * 让滚动条以独立的下方区域出现、不挤占标签高度（避免遮挡文字）。
+ * 标签增删 / 窗口缩放后都应调用。
+ */
+function updateTabNavScroll() {
+  const tabNav = document.getElementById('tabNav');
+  if (!tabNav) return;
+  const overflowing = tabNav.scrollWidth > tabNav.clientWidth + 1;
+  tabNav.classList.toggle('has-x-scroll', overflowing);
+}
+
+// ====== 侧栏横向切换：连接 / 搜索 / SQL 文件 ======
+
+const SIDE_VIEW_MAP = { connections: 'connectionsView', search: 'searchView', snippets: 'snippetsView' };
+
+function initSideTabs() {
+  const tabs = document.getElementById('sideTabs');
+  if (!tabs) return;
+  tabs.addEventListener('click', function(e) {
+    const btn = e.target.closest('.side-tab');
+    if (btn) switchSideView(btn.dataset.view);
+  });
+}
+
+function switchSideView(view) {
+  if (!SIDE_VIEW_MAP[view]) return;
+  document.querySelectorAll('.side-tab').forEach(b => {
+    b.classList.toggle('active', b.dataset.view === view);
+  });
+  document.querySelectorAll('.side-view').forEach(v => v.classList.remove('active'));
+  const target = document.getElementById(SIDE_VIEW_MAP[view]);
+  if (target) target.classList.add('active');
+  if (view === 'search') {
+    const input = document.getElementById('dbSearchInput');
+    if (input) setTimeout(() => input.focus(), 0);
+  } else if (view === 'snippets' && !snippetsLoaded) {
+    loadSnippets();
+  }
+}
+
+// ====== 搜索视图：全局搜索连接 / 数据库 / 表 ======
+
+/** 当前渲染的搜索结果（点击时按 data-idx 取回原始对象，避免 id 类型被字符串化） */
+let dbSearchResultsCache = [];
+
+function initDbSearch() {
+  const input = document.getElementById('dbSearchInput');
+  const results = document.getElementById('dbSearchResults');
+  const summary = document.getElementById('dbSearchSummary');
+  if (!input || !results || !summary) return;
+
+  let timer = null;
+  input.addEventListener('input', function() {
+    clearTimeout(timer);
+    timer = setTimeout(() => renderDbSearch(input.value.trim()), 120);
+  });
+  input.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape') {
+      input.value = '';
+      renderDbSearch('');
+    }
+  });
+
+  results.addEventListener('click', function(e) {
+    const el = e.target.closest('.search-result');
+    if (!el) return;
+    const m = dbSearchResultsCache[Number(el.dataset.idx)];
+    if (!m) return;
+    if (m.kind === 'table') {
+      createDataTab(m.connId, m.dbName, m.tableName);
+    } else if (m.kind === 'database') {
+      revealInTree(m.connId, m.dbName);
+    } else {
+      revealInTree(m.connId, null);
+    }
+  });
+
+  summary.addEventListener('click', async function(e) {
+    if (!e.target.closest('[data-action="index-all"]')) return;
+    await indexAllConnections(summary);
+    renderDbSearch(input.value.trim());
+  });
+
+  // 初始提示
+  renderDbSearch('');
+}
+
+function renderDbSearch(query) {
+  const results = document.getElementById('dbSearchResults');
+  const summary = document.getElementById('dbSearchSummary');
+  if (!results || !summary) return;
+
+  dbSearchResultsCache = [];
+  results.innerHTML = '';
+
+  const q = query.toLowerCase();
+  const unindexed = connectionsData.filter(c => !loadedDatabasesCache.has(c.id));
+
+  if (!q) {
+    summary.innerHTML = unindexed.length
+      ? '输入关键字搜索连接 / 数据库 / 表。<a data-action="index-all">索引全部</a>以扩大搜索范围。'
+      : '输入关键字搜索连接 / 数据库 / 表。';
+    return;
+  }
+
+  const MAX = 300;
+  const matches = [];
+  connectionsData.forEach(conn => {
+    const connName = conn.name || '';
+    if (connName.toLowerCase().includes(q)) {
+      matches.push({ kind: 'connection', connId: conn.id, label: connName, sub: (conn.db_type || '').toUpperCase() });
+    }
+    const dbs = loadedDatabasesCache.get(conn.id) || [];
+    dbs.forEach(db => {
+      const dbName = db.name || '';
+      if (dbName.toLowerCase().includes(q)) {
+        matches.push({ kind: 'database', connId: conn.id, dbName: dbName, label: dbName, sub: connName });
+      }
+      (db.tables || []).forEach(t => {
+        const tn = String(t);
+        if (tn.toLowerCase().includes(q)) {
+          matches.push({ kind: 'table', connId: conn.id, dbName: dbName, tableName: tn, label: tn, sub: connName + ' / ' + dbName });
+        }
+      });
+    });
+  });
+
+  const order = { table: 0, database: 1, connection: 2 };
+  matches.sort((a, b) => (order[a.kind] - order[b.kind]) || a.label.localeCompare(b.label));
+
+  const shown = matches.slice(0, MAX);
+  dbSearchResultsCache = shown;
+
+  if (shown.length === 0) {
+    summary.innerHTML = '';
+    results.innerHTML = '<div class="search-empty">未找到匹配项'
+      + (unindexed.length ? '<br>部分连接尚未索引，点上方“索引全部”再试' : '')
+      + '</div>';
+    return;
+  }
+
+  summary.innerHTML = matches.length + ' 个结果'
+    + (matches.length > MAX ? '（仅显示前 ' + MAX + '）' : '')
+    + (unindexed.length ? ' · <a data-action="index-all">索引全部</a>' : '');
+
+  const frag = document.createDocumentFragment();
+  shown.forEach((m, idx) => {
+    const el = document.createElement('div');
+    el.className = 'search-result';
+    el.dataset.idx = String(idx);
+    el.title = m.sub ? (m.label + '\n' + m.sub) : m.label;
+    el.innerHTML = searchKindIcon(m.kind)
+      + '<div class="sr-main">'
+      + '<span class="sr-label">' + highlightMatch(m.label, query) + '</span>'
+      + (m.sub ? '<span class="sr-sub">' + escapeHtml(m.sub) + '</span>' : '')
+      + '</div>';
+    frag.appendChild(el);
+  });
+  results.appendChild(frag);
+}
+
+function highlightMatch(text, query) {
+  const s = String(text);
+  if (!query) return escapeHtml(s);
+  const i = s.toLowerCase().indexOf(query.toLowerCase());
+  if (i < 0) return escapeHtml(s);
+  return escapeHtml(s.slice(0, i))
+    + '<mark>' + escapeHtml(s.slice(i, i + query.length)) + '</mark>'
+    + escapeHtml(s.slice(i + query.length));
+}
+
+function searchKindIcon(kind) {
+  if (kind === 'table') {
+    return '<svg class="sr-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"></rect><line x1="3" y1="9" x2="21" y2="9"></line><line x1="9" y1="21" x2="9" y2="9"></line></svg>';
+  }
+  if (kind === 'database') {
+    return '<svg class="sr-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path></svg>';
+  }
+  return '<svg class="sr-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="8" rx="2"></rect><rect x="2" y="14" width="20" height="8" rx="2"></rect><line x1="6" y1="6" x2="6.01" y2="6"></line><line x1="6" y1="18" x2="6.01" y2="18"></line></svg>';
+}
+
+/** 切到连接管理视图并在树里展开/定位到目标连接（及数据库） */
+async function revealInTree(connId, dbName) {
+  switchSideView('connections');
+  const item = document.querySelector('.connection-item[data-connection-id="' + CSS.escape(String(connId)) + '"]');
+  if (!item) return;
+  const header = item.querySelector('.connection-header');
+  if (header && !item.classList.contains('expanded')) {
+    header.click();
+  }
+  item.scrollIntoView({ block: 'nearest' });
+  if (!dbName) return;
+  // 数据库节点是展开连接后异步渲染的，轮询等待其出现再展开
+  for (let i = 0; i < 30; i++) {
+    const dbItem = item.querySelector('.database-item[data-db-name="' + CSS.escape(dbName) + '"]');
+    if (dbItem) {
+      const dbHeader = dbItem.querySelector('.database-header');
+      // Redis 的库点击会开控制台，这里只做定位不主动展开
+      if (dbHeader && dbItem.dataset.dbType !== 'redis' && !dbItem.classList.contains('expanded')) {
+        dbHeader.click();
+      }
+      dbItem.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    await new Promise(r => setTimeout(r, 60));
+  }
+}
+
+/** 为尚未索引的连接拉取数据库/表列表，扩大搜索覆盖范围（用户主动触发） */
+async function indexAllConnections(summaryEl) {
+  const targets = connectionsData.filter(c => !loadedDatabasesCache.has(c.id));
+  if (targets.length === 0) return;
+  if (summaryEl) {
+    summaryEl.innerHTML = '<span class="db-spinner db-spinner--sm"></span> 正在索引 ' + targets.length + ' 个连接…';
+  }
+  let okCount = 0;
+  for (const c of targets) {
+    try {
+      const { invoke } = getTauriApi();
+      const dbs = await invoke('get_databases', { connectionId: c.id });
+      loadedDatabasesCache.set(c.id, dbs || []);
+      okCount++;
+    } catch (e) {
+      console.warn('索引连接失败:', c.name, e);
+    }
+  }
+  if (okCount > 0) showDbToast('已索引 ' + okCount + ' 个连接');
+}
+
+// ====== SQL 文件管理：常用 SQL / Redis 片段的分类存储 ======
+
+/** 分类树：[{ id, name, collapsed, snippets: [{ id, name, type, content, updatedAt }] }] */
+let snippetCategories = [];
+let snippetsLoaded = false;
+/** 当前正在编辑的片段定位（null 表示新建）；newCategoryId 用于新建时预选分类 */
+let snippetEditing = null;
+
+function genSnippetId(prefix) {
+  return prefix + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+}
+
+async function loadSnippets() {
+  try {
+    const { invoke } = getTauriApi();
+    const data = await invoke('sql_snippets_load');
+    snippetCategories = Array.isArray(data) ? data : [];
+  } catch (e) {
+    console.error('加载 SQL 片段失败:', e);
+    snippetCategories = [];
+  }
+  snippetsLoaded = true;
+  renderSnippetTree();
+}
+
+async function saveSnippets() {
+  try {
+    const { invoke } = getTauriApi();
+    await invoke('sql_snippets_save', { categories: snippetCategories });
+  } catch (e) {
+    console.error('保存 SQL 片段失败:', e);
+    showDbToast('保存失败：' + String(e));
+  }
+}
+
+function findSnippetCategory(catId) {
+  return snippetCategories.find(c => c.id === catId);
+}
+
+function initSnippets() {
+  const tree = document.getElementById('snippetTree');
+  const newCatBtn = document.getElementById('newSnippetCategoryBtn');
+  const newSnippetBtn = document.getElementById('newSnippetBtn');
+  if (!tree) return;
+
+  if (newCatBtn) {
+    newCatBtn.addEventListener('click', function() {
+      const name = (prompt('新建分类名称：', '') || '').trim();
+      if (!name) return;
+      snippetCategories.push({ id: genSnippetId('cat'), name: name, collapsed: false, snippets: [] });
+      saveSnippets();
+      renderSnippetTree();
+    });
+  }
+
+  if (newSnippetBtn) {
+    newSnippetBtn.addEventListener('click', function() {
+      openSnippetModal(null, null);
+    });
+  }
+
+  // 分类折叠 / 片段打开（事件委托）
+  tree.addEventListener('click', function(e) {
+    const catHeader = e.target.closest('.snippet-cat-header');
+    if (catHeader) {
+      const cat = findSnippetCategory(catHeader.dataset.catId);
+      if (cat) {
+        cat.collapsed = !cat.collapsed;
+        saveSnippets();
+        renderSnippetTree();
+      }
+      return;
+    }
+    const item = e.target.closest('.snippet-item');
+    if (item) {
+      openSnippetModal(item.dataset.catId, item.dataset.snippetId);
+    }
+  });
+
+  // 右键菜单
+  tree.addEventListener('contextmenu', function(e) {
+    const item = e.target.closest('.snippet-item');
+    if (item) {
+      e.preventDefault();
+      showSnippetItemMenu(e, item.dataset.catId, item.dataset.snippetId);
+      return;
+    }
+    const catHeader = e.target.closest('.snippet-cat-header');
+    if (catHeader) {
+      e.preventDefault();
+      showSnippetCategoryMenu(e, catHeader.dataset.catId);
+    }
+  });
+
+  initSnippetModal();
+}
+
+function renderSnippetTree() {
+  const tree = document.getElementById('snippetTree');
+  if (!tree) return;
+  tree.innerHTML = '';
+
+  if (snippetCategories.length === 0) {
+    tree.innerHTML = '<div class="snippet-empty">还没有 SQL 文件<br>点上方按钮新建分类或文件</div>';
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  snippetCategories.forEach(cat => {
+    const catEl = document.createElement('div');
+    catEl.className = 'snippet-category' + (cat.collapsed ? ' collapsed' : '');
+
+    const header = document.createElement('div');
+    header.className = 'snippet-cat-header';
+    header.dataset.catId = cat.id;
+    header.innerHTML = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="6 9 12 15 18 9"></polygon></svg>'
+      + '<span class="snippet-cat-name">' + escapeHtml(cat.name) + '</span>'
+      + '<span class="snippet-cat-count">' + (cat.snippets ? cat.snippets.length : 0) + '</span>';
+
+    const list = document.createElement('div');
+    list.className = 'snippet-list';
+    const snippets = cat.snippets || [];
+    if (snippets.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'snippet-cat-empty';
+      empty.textContent = '空分类';
+      list.appendChild(empty);
+    } else {
+      snippets.forEach(s => {
+        const it = document.createElement('div');
+        it.className = 'snippet-item';
+        it.dataset.catId = cat.id;
+        it.dataset.snippetId = s.id;
+        it.title = s.name;
+        const typeClass = s.type === 'redis' ? 'type-redis' : (s.type === 'other' ? '' : 'type-sql');
+        const typeLabel = s.type === 'redis' ? 'REDIS' : (s.type === 'other' ? '通用' : 'SQL');
+        it.innerHTML = '<svg class="si-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>'
+          + '<span class="snippet-name">' + escapeHtml(s.name) + '</span>'
+          + '<span class="snippet-type-badge ' + typeClass + '">' + typeLabel + '</span>';
+        list.appendChild(it);
+      });
+    }
+
+    catEl.appendChild(header);
+    catEl.appendChild(list);
+    frag.appendChild(catEl);
+  });
+  tree.appendChild(frag);
+}
+
+// ---- SQL 文件编辑模态框 ----
+
+function initSnippetModal() {
+  const modal = document.getElementById('snippetModal');
+  if (!modal) return;
+  const closeOnBg = function(e) { if (e.target === modal) modal.classList.remove('active'); };
+  modal.addEventListener('click', closeOnBg);
+
+  const catSelect = document.getElementById('snippetCategorySelect');
+  catSelect.addEventListener('change', function() {
+    if (this.value === '__new__') {
+      const name = (prompt('新建分类名称：', '') || '').trim();
+      if (name) {
+        const cat = { id: genSnippetId('cat'), name: name, collapsed: false, snippets: [] };
+        snippetCategories.push(cat);
+        saveSnippets();
+        renderSnippetTree();
+        fillSnippetCategoryOptions(cat.id);
+      } else {
+        fillSnippetCategoryOptions(snippetEditing && snippetEditing.catId);
+      }
+    }
+  });
+
+  document.getElementById('snippetSaveBtn').addEventListener('click', saveSnippetFromModal);
+  document.getElementById('snippetDeleteBtn').addEventListener('click', deleteSnippetFromModal);
+  document.getElementById('snippetCopyBtn').addEventListener('click', function() {
+    const content = document.getElementById('snippetContentInput').value;
+    copyTextToClipboard(content);
+    showDbToast('已复制');
+  });
+  document.getElementById('snippetInsertBtn').addEventListener('click', function() {
+    const content = document.getElementById('snippetContentInput').value;
+    if (insertSnippetToActiveEditor(content)) {
+      document.getElementById('snippetModal').classList.remove('active');
+    }
+  });
+}
+
+function fillSnippetCategoryOptions(selectedCatId) {
+  const sel = document.getElementById('snippetCategorySelect');
+  if (!sel) return;
+  let html = '';
+  snippetCategories.forEach(c => {
+    html += '<option value="' + c.id + '">' + escapeHtml(c.name) + '</option>';
+  });
+  html += '<option value="__new__">＋ 新建分类…</option>';
+  sel.innerHTML = html;
+  if (selectedCatId) sel.value = selectedCatId;
+}
+
+function openSnippetModal(catId, snippetId) {
+  const modal = document.getElementById('snippetModal');
+  if (!modal) return;
+
+  // 新建片段且无分类时，自动建一个“未分类”
+  if (!snippetId && snippetCategories.length === 0) {
+    snippetCategories.push({ id: genSnippetId('cat'), name: '未分类', collapsed: false, snippets: [] });
+    saveSnippets();
+    renderSnippetTree();
+  }
+
+  snippetEditing = snippetId ? { catId: catId, snippetId: snippetId } : null;
+
+  const nameInput = document.getElementById('snippetNameInput');
+  const typeSelect = document.getElementById('snippetTypeSelect');
+  const contentInput = document.getElementById('snippetContentInput');
+  const title = document.getElementById('snippetModalTitle');
+  const deleteBtn = document.getElementById('snippetDeleteBtn');
+
+  if (snippetId) {
+    const cat = findSnippetCategory(catId);
+    const snip = cat && (cat.snippets || []).find(s => s.id === snippetId);
+    if (!snip) return;
+    title.textContent = '编辑 SQL 文件';
+    nameInput.value = snip.name || '';
+    typeSelect.value = snip.type || 'sql';
+    contentInput.value = snip.content || '';
+    fillSnippetCategoryOptions(catId);
+    deleteBtn.style.display = '';
+  } else {
+    title.textContent = '新建 SQL 文件';
+    nameInput.value = '';
+    typeSelect.value = 'sql';
+    contentInput.value = '';
+    fillSnippetCategoryOptions(catId || (snippetCategories[0] && snippetCategories[0].id));
+    deleteBtn.style.display = 'none';
+  }
+
+  modal.classList.add('active');
+  setTimeout(() => nameInput.focus(), 0);
+}
+
+function saveSnippetFromModal() {
+  const name = document.getElementById('snippetNameInput').value.trim();
+  const type = document.getElementById('snippetTypeSelect').value;
+  const content = document.getElementById('snippetContentInput').value;
+  const targetCatId = document.getElementById('snippetCategorySelect').value;
+
+  if (!name) { alert('请填写名称'); return; }
+  if (!targetCatId || targetCatId === '__new__') { alert('请选择分类'); return; }
+
+  const targetCat = findSnippetCategory(targetCatId);
+  if (!targetCat) { alert('分类不存在'); return; }
+  if (!Array.isArray(targetCat.snippets)) targetCat.snippets = [];
+
+  if (snippetEditing) {
+    // 编辑：可能跨分类移动
+    const fromCat = findSnippetCategory(snippetEditing.catId);
+    const snip = fromCat && (fromCat.snippets || []).find(s => s.id === snippetEditing.snippetId);
+    if (!snip) return;
+    snip.name = name;
+    snip.type = type;
+    snip.content = content;
+    snip.updatedAt = Date.now();
+    if (fromCat !== targetCat) {
+      fromCat.snippets = fromCat.snippets.filter(s => s.id !== snip.id);
+      targetCat.snippets.push(snip);
+    }
+  } else {
+    targetCat.snippets.push({
+      id: genSnippetId('snip'),
+      name: name,
+      type: type,
+      content: content,
+      updatedAt: Date.now(),
+    });
+  }
+
+  saveSnippets();
+  renderSnippetTree();
+  document.getElementById('snippetModal').classList.remove('active');
+  showDbToast('已保存');
+}
+
+function deleteSnippetFromModal() {
+  if (!snippetEditing) return;
+  if (!confirm('确定删除这个 SQL 文件？')) return;
+  const cat = findSnippetCategory(snippetEditing.catId);
+  if (cat) cat.snippets = (cat.snippets || []).filter(s => s.id !== snippetEditing.snippetId);
+  saveSnippets();
+  renderSnippetTree();
+  document.getElementById('snippetModal').classList.remove('active');
+  showDbToast('已删除');
+}
+
+/** 把片段内容写入当前激活标签的查询编辑器 */
+function insertSnippetToActiveEditor(content) {
+  const tab = tabs.find(t => t.id === activeTabId);
+  if (!tab) {
+    showDbToast('请先打开一个查询标签');
+    return false;
+  }
+  if (tab.editor && typeof tab.editor.setValue === 'function') {
+    tab.editor.setValue(content);
+    if (typeof tab.editor.focus === 'function') tab.editor.focus();
+  } else {
+    const ta = document.getElementById(tab.id + '_sqlQueryInput');
+    if (ta) {
+      ta.value = content;
+      ta.focus();
+    } else {
+      showDbToast('当前标签不支持插入');
+      return false;
+    }
+  }
+  showDbToast('已插入到编辑器');
+  return true;
+}
+
+function copyTextToClipboard(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text);
+      return;
+    }
+  } catch (_) { /* fall through */ }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); } catch (_) { /* ignore */ }
+  document.body.removeChild(ta);
+}
+
+// ---- 片段 / 分类 右键菜单 ----
+
+function buildSnippetMenu(e, items) {
+  document.querySelector('.connection-context-menu')?.remove();
+  const menu = document.createElement('div');
+  menu.className = 'connection-context-menu';
+  menu.style.cssText = 'position: fixed; left: ' + e.pageX + 'px; top: ' + e.pageY + 'px;'
+    + ' z-index: 1000; background: var(--bg-primary); border: 1px solid var(--border-color);'
+    + ' border-radius: 4px; box-shadow: 0 2px 8px rgba(0,0,0,0.15); padding: 4px 0; min-width: 150px;';
+  items.forEach(it => {
+    const el = document.createElement('div');
+    el.className = 'menu-item' + (it.danger ? ' danger' : '');
+    el.textContent = it.label;
+    el.style.cssText = 'padding: 8px 12px; cursor: pointer; font-size: 13px;';
+    el.addEventListener('mouseenter', function() { this.style.background = 'var(--bg-hover)'; });
+    el.addEventListener('mouseleave', function() { this.style.background = 'transparent'; });
+    el.addEventListener('click', function() { menu.remove(); it.onClick(); });
+    menu.appendChild(el);
+  });
+  document.body.appendChild(menu);
+  const close = function() { menu.remove(); document.removeEventListener('click', close); };
+  setTimeout(() => document.addEventListener('click', close), 100);
+}
+
+function showSnippetCategoryMenu(e, catId) {
+  buildSnippetMenu(e, [
+    { label: '新建文件', onClick: () => openSnippetModal(catId, null) },
+    { label: '重命名分类', onClick: () => {
+      const cat = findSnippetCategory(catId);
+      if (!cat) return;
+      const name = (prompt('重命名分类：', cat.name) || '').trim();
+      if (name) { cat.name = name; saveSnippets(); renderSnippetTree(); }
+    } },
+    { label: '删除分类', danger: true, onClick: () => {
+      const cat = findSnippetCategory(catId);
+      if (!cat) return;
+      const n = (cat.snippets || []).length;
+      if (!confirm('确定删除分类「' + cat.name + '」' + (n ? '及其中 ' + n + ' 个文件' : '') + '？')) return;
+      snippetCategories = snippetCategories.filter(c => c.id !== catId);
+      saveSnippets();
+      renderSnippetTree();
+    } },
+  ]);
+}
+
+function showSnippetItemMenu(e, catId, snippetId) {
+  const cat = findSnippetCategory(catId);
+  const snip = cat && (cat.snippets || []).find(s => s.id === snippetId);
+  if (!snip) return;
+  buildSnippetMenu(e, [
+    { label: '插入到编辑器', onClick: () => insertSnippetToActiveEditor(snip.content || '') },
+    { label: '复制内容', onClick: () => { copyTextToClipboard(snip.content || ''); showDbToast('已复制'); } },
+    { label: '编辑', onClick: () => openSnippetModal(catId, snippetId) },
+    { label: '删除', danger: true, onClick: () => {
+      if (!confirm('确定删除「' + snip.name + '」？')) return;
+      cat.snippets = (cat.snippets || []).filter(s => s.id !== snippetId);
+      saveSnippets();
+      renderSnippetTree();
+    } },
+  ]);
 }
 
 function initConnectionModal() {
@@ -1351,7 +2001,6 @@ function createRedisConsoleTab(connectionId, dbName) {
   const tabItem = document.createElement('div');
   tabItem.className = 'tab-item';
   tabItem.setAttribute('data-tab-id', tabId);
-  tabItem.draggable = true;
   tabItem.innerHTML = `
     <span>${tabTitle}</span>
     <button class="btn-icon close-tab">
@@ -1739,7 +2388,6 @@ function createStructureTab(connectionId, dbName, tableName) {
   const tabItem = document.createElement('div');
   tabItem.className = 'tab-item';
   tabItem.setAttribute('data-tab-id', tabId);
-  tabItem.draggable = true;
   tabItem.innerHTML = `
     <span>${tabTitle}</span>
     <button class="btn-icon close-tab">
@@ -1808,7 +2456,6 @@ function createDataTab(connectionId, dbName, tableName) {
   const tabItem = document.createElement('div');
   tabItem.className = 'tab-item';
   tabItem.setAttribute('data-tab-id', tabId);
-  tabItem.draggable = true;
   tabItem.innerHTML = `
     <span>${tabTitle}</span>
     <button class="btn-icon close-tab">
@@ -1965,6 +2612,7 @@ function activateTab(tabId) {
     
     syncSidebarSelection(tab);
   }
+  updateTabNavScroll();
 }
 
 function syncSidebarSelection(tab) {
@@ -2017,6 +2665,7 @@ function closeTab(tabId) {
         activeTabId = null;
       }
     }
+    updateTabNavScroll();
   }
 }
 

@@ -89,6 +89,10 @@ pub fn run() {
             commands::chat_store::chat_delete_session,
             commands::chat_store::chat_clear_sessions,
 
+            // 常用 SQL / Redis 片段的分类管理
+            commands::sql_store::sql_snippets_load,
+            commands::sql_store::sql_snippets_save,
+
             // 数据库连接探活与轮询
             commands::probe::start_probe_loop,
             commands::probe::stop_probe_loop,
