@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "ai-go"
-version = "1.5.3"
+version = "1.5.4"
 dependencies = [
  "curl",
  "dirs 5.0.1",
