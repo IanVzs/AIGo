@@ -232,8 +232,10 @@ fn cancel_map() -> std::sync::MutexGuard<'static, HashMap<String, Arc<AtomicBool
 pub enum StreamEvent {
     /// 开始尝试某个模型（前端据此清空当前缓冲）
     Start { profile_id: String },
-    /// 新增文本片段
+    /// 新增正文文本片段
     Delta { text: String },
+    /// 新增推理 / 思考过程片段
+    Reasoning { text: String },
 }
 
 /// 流式多轮对话：文本片段通过 channel 实时推送，最终完整回复作为返回值。
@@ -266,6 +268,7 @@ pub async fn ai_chat_stream(
             let ev = match u {
                 ai::StreamUpdate::Start(profile_id) => StreamEvent::Start { profile_id },
                 ai::StreamUpdate::Delta(text) => StreamEvent::Delta { text },
+                ai::StreamUpdate::Reasoning(text) => StreamEvent::Reasoning { text },
             };
             let _ = channel.send(ev);
         };

@@ -83,8 +83,10 @@ pub struct ChatRequest {
 pub enum StreamUpdate {
     /// 即将尝试某个 profile（前端据此重置当前缓冲，便于失败回退）
     Start(String),
-    /// 一段新增文本
+    /// 一段新增的正文文本
     Delta(String),
+    /// 一段新增的推理 / 思考过程文本（部分模型如 deepseek-reasoner 会返回）
+    Reasoning(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,6 +105,11 @@ struct StreamChoice {
 struct StreamDelta {
     #[serde(default)]
     content: Option<String>,
+    // 不同厂商的思考字段命名：DeepSeek 用 reasoning_content，部分用 reasoning
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,11 +398,11 @@ fn call_one(profile: &LLMProfile, messages: &[ChatMessage]) -> Result<ChatRespon
 fn call_one_stream<F, S>(
     profile: &LLMProfile,
     messages: &[ChatMessage],
-    on_delta: &mut F,
+    on_update: &mut F,
     should_stop: &S,
 ) -> Result<String, AIError>
 where
-    F: FnMut(&str),
+    F: FnMut(StreamUpdate),
     S: Fn() -> bool,
 {
     use std::io::BufRead;
@@ -447,10 +454,20 @@ where
         }
         if let Ok(chunk) = serde_json::from_str::<StreamChunk>(data) {
             if let Some(choice) = chunk.choices.first() {
+                let reasoning = choice
+                    .delta
+                    .reasoning_content
+                    .as_deref()
+                    .or(choice.delta.reasoning.as_deref());
+                if let Some(r) = reasoning {
+                    if !r.is_empty() {
+                        on_update(StreamUpdate::Reasoning(r.to_string()));
+                    }
+                }
                 if let Some(content) = &choice.delta.content {
                     if !content.is_empty() {
                         acc.push_str(content.as_str());
-                        on_delta(content.as_str());
+                        on_update(StreamUpdate::Delta(content.to_string()));
                     }
                 }
             }
@@ -615,8 +632,7 @@ where
         // 通知前端：开始尝试这个 profile（用于失败回退时重置缓冲）
         on_update(StreamUpdate::Start(pid.clone()));
 
-        let mut emit = |s: &str| on_update(StreamUpdate::Delta(s.to_string()));
-        match call_one_stream(&profile, messages, &mut emit, should_stop) {
+        match call_one_stream(&profile, messages, on_update, should_stop) {
             Ok(content) => {
                 let duration = started.elapsed().as_millis() as u64;
                 health.record_success(&pid);

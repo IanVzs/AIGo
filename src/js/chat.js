@@ -252,6 +252,8 @@ function openModeMenu() {
   menu.classList.add('show');
   chip.classList.add('open');
   chip.setAttribute('aria-expanded', 'true');
+  // 每次打开都拉一次最新模型列表：设置页新增/删除的模型即时可见
+  loadProfiles();
 }
 
 function closeModeMenu() {
@@ -810,6 +812,7 @@ function normalizeSession(s) {
     updatedAt: s.updatedAt || s.updated_at || s.createdAt || Date.now(),
     archived: !!s.archived,
     pinned: !!s.pinned,
+    thinking: !!s.thinking,
     model: typeof s.model === 'string' ? s.model : 'auto',
     system: typeof s.system === 'string' ? s.system : '',
     messages: Array.isArray(s.messages) ? s.messages.map(normalizeMessage) : [],
@@ -825,6 +828,7 @@ function sessionPayload(s) {
     updatedAt: s.updatedAt,
     archived: !!s.archived,
     pinned: !!s.pinned,
+    thinking: !!s.thinking,
     model: s.model || 'auto',
     system: s.system || '',
     messages: (s.messages || []).map(m => {
@@ -1528,6 +1532,9 @@ function renderUserMessage(container, msg) {
 function renderAiMessage(container, msg, opts = {}) {
   const el = document.createElement('div');
   el.className = 'msg ai' + (msg.error ? ' error' : '');
+  if (!msg.error && msg.reasoning && opts.thinking) {
+    el.appendChild(buildThinkingBlock(msg.reasoning, { open: false }));
+  }
   const msgContent = document.createElement('div');
   msgContent.className = 'msg-content';
   const inner = document.createElement('div');
@@ -1565,7 +1572,7 @@ function renderConversation() {
   const lastIdx = s.messages.length - 1;
   s.messages.forEach((m, idx) => {
     if (m.role === 'user') renderUserMessage(messages, m);
-    else renderAiMessage(messages, m, { regenerate: idx === lastIdx && !sending });
+    else renderAiMessage(messages, m, { regenerate: idx === lastIdx && !sending, thinking: !!s.thinking });
   });
 }
 
@@ -1574,6 +1581,7 @@ function renderAll() {
   renderTopbar();
   renderConversation();
   updateModelChip();
+  updateThinkToggle();
 }
 
 /* ================================================================ */
@@ -1620,6 +1628,51 @@ function makeModelLabel(name) {
   span.textContent = name;
   span.title = '回答模型';
   return span;
+}
+
+// 思考过程折叠块。live=true 时显示加载态并默认展开（流式中），否则默认折叠。
+function buildThinkingBlock(text, opts = {}) {
+  const block = document.createElement('div');
+  block.className = 'thinking-block' + (opts.open ? ' open' : '');
+
+  const head = document.createElement('div');
+  head.className = 'thinking-head';
+  const headLabel = opts.live ? '思考中…' : '思考过程';
+  const lead = opts.live
+    ? '<span class="thinking-dot-spin"></span>'
+    : '<span class="think-ico">💭</span>';
+  head.innerHTML = lead + '<span>' + headLabel + '</span><span class="thinking-chev">▾</span>';
+
+  const body = document.createElement('div');
+  body.className = 'thinking-body';
+  body.textContent = text || '';
+
+  head.onclick = () => block.classList.toggle('open');
+  block.appendChild(head);
+  block.appendChild(body);
+  return block;
+}
+
+function updateThinkToggle() {
+  const btn = document.getElementById('thinkToggle');
+  if (!btn) return;
+  const s = currentSession();
+  const on = !!(s && s.thinking);
+  btn.classList.toggle('on', on);
+  btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  btn.title = on
+    ? '思考模式已开：显示模型推理过程（需模型支持，如 deepseek-reasoner）'
+    : '思考模式已关，点此开启（显示模型推理过程，需模型支持）';
+}
+
+async function toggleThinking() {
+  const s = currentSession();
+  if (!s) return;
+  s.thinking = !s.thinking;
+  await storeSaveSession(s);
+  updateThinkToggle();
+  // 生成中不重画，避免销毁正在流式的气泡；本回合结束会自动重画
+  if (!sending) renderConversation();
 }
 
 // 构造给模型的消息：截断到窗口大小，并保证以 user 开头（部分兼容端点要求）。
@@ -1678,6 +1731,24 @@ async function runAssistantTurn(session, lastUserOverride) {
     autoScrollToBottom();
   }
 
+  let reasoningAcc = '';
+  let liveThinkBody = null;
+  function ensureLiveThinking() {
+    if (!liveThinkBody) {
+      if (thinking && thinking.parentNode) thinking.parentNode.removeChild(thinking);
+      const block = buildThinkingBlock('', { open: true, live: true });
+      const contentMsg = aiContentDiv ? aiContentDiv.closest('.msg-content') : null;
+      ai.insertBefore(block, contentMsg); // contentMsg 为 null 时等价 append，保证思考块在正文之上
+      liveThinkBody = block.querySelector('.thinking-body');
+    }
+    return liveThinkBody;
+  }
+  function setLiveThinking(text) {
+    const el = ensureLiveThinking();
+    el.textContent = text;
+    autoScrollToBottom();
+  }
+
   let simulateAbort = false;
   async function simulateTyping(text) {
     const full = text || '(无回复)';
@@ -1731,10 +1802,17 @@ async function runAssistantTurn(session, lastUserOverride) {
         if (!ev) return;
         if (ev.event === 'start') {
           acc = '';
-          if (stillCurrent()) setStreamText('');
+          reasoningAcc = '';
+          if (stillCurrent()) {
+            setStreamText('');
+            if (liveThinkBody) liveThinkBody.textContent = '';
+          }
         } else if (ev.event === 'delta') {
           acc += (ev.data && ev.data.text) || '';
           if (stillCurrent()) setStreamText(acc);
+        } else if (ev.event === 'reasoning') {
+          reasoningAcc += (ev.data && ev.data.text) || '';
+          if (stillCurrent() && session.thinking) setLiveThinking(reasoningAcc);
         }
       };
       const result = await invoke('ai_chat_stream', { messages: apiMessages, system, profile: preferred, sid: streamId, channel: ch });
@@ -1757,7 +1835,9 @@ async function runAssistantTurn(session, lastUserOverride) {
   if (!failed) {
     if (profileId) log(`AI 回复（profile: ${profileId}）`);
     const modelName = profileId ? (profileById(profileId) ? profileById(profileId).name : '') : '';
-    session.messages.push({ role: 'assistant', content: reply || '(无回复)', ts: Date.now(), error: false, model: modelName, profileId });
+    const assistantMsg = { role: 'assistant', content: reply || '(无回复)', ts: Date.now(), error: false, model: modelName, profileId };
+    if (reasoningAcc) assistantMsg.reasoning = reasoningAcc; // 仅内存保留（不落盘），供本次会话内展示
+    session.messages.push(assistantMsg);
     session.updatedAt = Date.now();
     await storeSaveSession(session);
 
@@ -1893,6 +1973,8 @@ function initChrome() {
   if (menuBtn) menuBtn.onclick = (e) => { e.stopPropagation(); toggleTopbarMenu(); };
   if (titleEl) titleEl.onclick = () => startTopbarRename();
   if (sysBadge) sysBadge.onclick = () => editSystemPrompt();
+  const thinkBtn = document.getElementById('thinkToggle');
+  if (thinkBtn) thinkBtn.onclick = () => toggleThinking();
   if (search) search.addEventListener('input', () => renderSidebar());
 
   document.addEventListener('keydown', (e) => {
@@ -1917,6 +1999,10 @@ function initChrome() {
   let collapsed = false;
   try { collapsed = localStorage.getItem(SIDEBAR_KEY) === '1'; } catch (e) {}
   applySidebarCollapsed(collapsed);
+
+  // 回到聊天页/窗口重新聚焦时刷新模型列表，跟上设置页的增删
+  window.addEventListener('focus', () => loadProfiles());
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) loadProfiles(); });
 }
 
 /* ================================================================ */
