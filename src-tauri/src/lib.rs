@@ -79,6 +79,15 @@ pub fn run() {
             commands::ai::get_llm_recent_records,
             commands::ai::reset_llm_metrics,
             commands::ai::ai_chat,
+            commands::ai::ai_chat_messages,
+            commands::ai::ai_chat_stream,
+            commands::ai::stop_ai_stream,
+
+            // 聊天会话持久化（多轮对话 / 历史归档）
+            commands::chat_store::chat_load_sessions,
+            commands::chat_store::chat_save_session,
+            commands::chat_store::chat_delete_session,
+            commands::chat_store::chat_clear_sessions,
 
             // 数据库连接探活与轮询
             commands::probe::start_probe_loop,

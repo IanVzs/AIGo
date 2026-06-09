@@ -1,3 +1,5 @@
+// Copyright (c) 2026 IanVzs. All rights reserved.
+
 function ensureTauriCompat() {
   if (typeof window === 'undefined') {
     return null;
@@ -48,7 +50,7 @@ function getTauriApi() {
 function waitForTauriAPI(maxAttempts = 30) {
   return new Promise((resolve) => {
     let attempts = 0;
-    
+
     function checkTauriAPI() {
       attempts++;
 
@@ -60,11 +62,10 @@ function waitForTauriAPI(maxAttempts = 30) {
         console.log("[前端日志] Tauri API 加载超时，将在非 Tauri 模式下运行");
         resolve({ available: false });
       } else {
-        console.log("[前端日志] 等待全局 Tauri API...");
         setTimeout(checkTauriAPI, 100);
       }
     }
-    
+
     checkTauriAPI();
   });
 }
@@ -73,13 +74,13 @@ ThemeManager.initIframePage();
 
 function log(message, isError = false) {
   const logMessage = `${isError ? '错误' : '信息'}: ${message}`;
-  
+
   if (isError) {
     console.error(`[前端日志] ${logMessage}`);
   } else {
     console.log(`[前端日志] ${logMessage}`);
   }
-  
+
   const tauri = ensureTauriCompat();
   if (tauri && tauri.core && typeof tauri.core.invoke === 'function') {
     tauri.core.invoke("log_frontend_message", { message: logMessage })
@@ -92,112 +93,162 @@ function log(message, isError = false) {
 let selectedFiles = [];
 
 /* ================================================================ */
-/*                       处理模式（路由）选择器                        */
+/*                           模型选择器                              */
 /* ================================================================ */
-/* 默认 auto（自动识别），用户可手动锁定到某个具体链路；            */
-/* 若拉取 /routes 失败则降级为仅有"自动识别"一项，不影响发送。      */
+/* 复用底部胶囊：列出「设置 → AI 模型」里配置好的 profile，可为每个对话    */
+/* 单独锁定一个模型；选「自动」则走主备链。选择随会话持久化。              */
 
-const DEFAULT_ROUTE = {
-  id: 'auto',
-  label: '自动识别',
-  icon: '✦',
-  description: '按关键词与大模型自动挑选最合适的处理链路（推荐）。',
-  default: true,
-};
+const AUTO_MODEL = { id: 'auto', name: '自动', desc: '按主备链自动选择（主模型优先，失败回退）。' };
 
-let availableRoutes = [DEFAULT_ROUTE];
-let selectedRouteId = 'auto';
+let llmProfiles = [];
+let llmPrimaryId = null;
 
-function getRouteById(id) {
-  return availableRoutes.find(r => r.id === id) || DEFAULT_ROUTE;
+function profileById(id) {
+  return llmProfiles.find(p => p.id === id) || null;
 }
 
-function updateModeChip() {
+function currentModelId() {
+  const s = currentSession();
+  return (s && s.model) ? s.model : 'auto';
+}
+
+function shortUrl(u) {
+  try { return new URL(u).host; }
+  catch (e) { return String(u || '').replace(/^https?:\/\//, '').split('/')[0]; }
+}
+
+function modelDisplayName(id) {
+  if (!id || id === 'auto') {
+    const primary = llmPrimaryId ? profileById(llmPrimaryId) : null;
+    return primary ? `自动 · ${primary.name}` : '自动';
+  }
+  const p = profileById(id);
+  return p ? p.name : '已删除的模型';
+}
+
+async function loadProfiles() {
+  const invoke = backendInvoke();
+  if (!invoke) return;
+  try {
+    const state = await invoke('get_llm_profiles');
+    llmProfiles = (state && Array.isArray(state.profiles)) ? state.profiles : [];
+    llmPrimaryId = (state && state.primary_id) || null;
+  } catch (e) {
+    log('加载模型列表失败: ' + e, true);
+    llmProfiles = [];
+  }
+  updateModelChip();
+  renderModelMenu();
+}
+
+function updateModelChip() {
   const chip = document.getElementById('modeChip');
   const iconEl = document.getElementById('modeChipIcon');
   const labelEl = document.getElementById('modeChipLabel');
   if (!chip || !iconEl || !labelEl) return;
-  const route = getRouteById(selectedRouteId);
-  iconEl.textContent = route.icon || '✦';
-  labelEl.textContent = route.label || route.id;
-  chip.dataset.mode = route.id;
-  chip.classList.toggle('locked', route.id !== 'auto');
-  chip.title = route.id === 'auto'
-    ? '当前由服务端自动识别处理分支，点此切换'
-    : `本次强制使用「${route.label}」，点此切换`;
+  const id = currentModelId();
+  const isAuto = !id || id === 'auto';
+  iconEl.textContent = isAuto ? '✦' : '◆';
+  labelEl.textContent = modelDisplayName(id);
+  chip.dataset.mode = id;
+  chip.classList.toggle('locked', !isAuto);
+  chip.title = isAuto
+    ? '当前自动选择模型，点此为本对话指定模型'
+    : `本对话固定使用「${modelDisplayName(id)}」，点此切换`;
 }
 
-function renderModeMenu() {
+function renderModelMenu() {
   const menu = document.getElementById('modeMenu');
   if (!menu) return;
+  const selected = currentModelId();
   menu.innerHTML = '';
-  
+
   const header = document.createElement('div');
   header.className = 'mode-menu-header';
-  header.textContent = '处理模式';
+  header.textContent = '选择模型';
   menu.appendChild(header);
-  
+
   const sub = document.createElement('div');
   sub.className = 'mode-menu-sub';
-  sub.textContent = '选择本次对话走哪条链路，不确定就交给"自动识别"。';
+  sub.textContent = llmProfiles.length
+    ? '为当前对话指定模型；选「自动」走主备链。'
+    : '还没有配置模型，去「设置 → AI 模型」添加后即可在此选择。';
   menu.appendChild(sub);
-  
-  availableRoutes.forEach(route => {
-    const opt = document.createElement('div');
-    opt.className = 'mode-option' + (route.id === selectedRouteId ? ' selected' : '');
-    opt.setAttribute('role', 'menuitemradio');
-    opt.setAttribute('aria-checked', route.id === selectedRouteId ? 'true' : 'false');
-    opt.dataset.routeId = route.id;
-    
+
+  const options = [AUTO_MODEL].concat(llmProfiles.map(p => ({
+    id: p.id,
+    name: p.name,
+    desc: (p.model || '') + (p.base_url ? ' · ' + shortUrl(p.base_url) : ''),
+  })));
+
+  options.forEach(opt => {
+    const isSel = (opt.id === selected) || (opt.id === 'auto' && (!selected || selected === 'auto'));
+    const el = document.createElement('div');
+    el.className = 'mode-option' + (isSel ? ' selected' : '');
+    el.setAttribute('role', 'menuitemradio');
+    el.setAttribute('aria-checked', isSel ? 'true' : 'false');
+
     const icon = document.createElement('span');
     icon.className = 'opt-icon';
-    icon.textContent = route.icon || '•';
-    
+    icon.textContent = opt.id === 'auto' ? '✦' : '◆';
+
     const body = document.createElement('div');
     body.className = 'opt-body';
-    
     const title = document.createElement('div');
     title.className = 'opt-title';
-    title.textContent = route.label || route.id;
-    if (route.id === 'auto') {
+    title.textContent = opt.name;
+    if (opt.id === 'auto') {
       const tag = document.createElement('span');
       tag.className = 'opt-tag';
       tag.textContent = '默认';
       title.appendChild(tag);
+    } else if (opt.id === llmPrimaryId) {
+      const tag = document.createElement('span');
+      tag.className = 'opt-tag';
+      tag.textContent = '主模型';
+      title.appendChild(tag);
     }
     body.appendChild(title);
-    
-    if (route.description) {
+    if (opt.desc) {
       const desc = document.createElement('div');
       desc.className = 'opt-desc';
-      desc.textContent = route.description;
+      desc.textContent = opt.desc;
       body.appendChild(desc);
     }
-    
+
     const check = document.createElement('span');
     check.className = 'opt-check';
     check.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" width="16" height="16"><polyline points="20 6 9 17 4 12"/></svg>';
-    
-    opt.appendChild(icon);
-    opt.appendChild(body);
-    opt.appendChild(check);
-    
-    opt.addEventListener('click', (e) => {
+
+    el.appendChild(icon);
+    el.appendChild(body);
+    el.appendChild(check);
+
+    el.addEventListener('click', (e) => {
       e.stopPropagation();
-      selectedRouteId = route.id;
-      updateModeChip();
-      renderModeMenu();
+      setSessionModel(opt.id);
       closeModeMenu();
     });
-    
-    menu.appendChild(opt);
+
+    menu.appendChild(el);
   });
+}
+
+async function setSessionModel(id) {
+  const s = currentSession();
+  if (!s) return;
+  s.model = id || 'auto';
+  s.updatedAt = Date.now();
+  await storeSaveSession(s);
+  updateModelChip();
+  renderModelMenu();
 }
 
 function openModeMenu() {
   const menu = document.getElementById('modeMenu');
   const chip = document.getElementById('modeChip');
   if (!menu || !chip) return;
+  renderModelMenu();
   menu.classList.add('show');
   chip.classList.add('open');
   chip.setAttribute('aria-expanded', 'true');
@@ -219,26 +270,18 @@ function toggleModeMenu() {
   else openModeMenu();
 }
 
-// AI 已切换为原生 Rust 实现，目前只有「自动识别」一种模式；
-// 未来若扩展处理链路（如「SQL 优化」「Redis 命令解释」），在这里追加即可。
-function loadAvailableRoutes() {
-  availableRoutes = [DEFAULT_ROUTE];
-  updateModeChip();
-  renderModeMenu();
-}
-
 function initModeSelector() {
   const chip = document.getElementById('modeChip');
   if (!chip) return;
   chip.setAttribute('aria-haspopup', 'menu');
   chip.setAttribute('aria-expanded', 'false');
-  
+
   chip.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
     toggleModeMenu();
   });
-  
+
   document.addEventListener('click', (e) => {
     const menu = document.getElementById('modeMenu');
     if (!menu || !menu.classList.contains('show')) return;
@@ -246,23 +289,26 @@ function initModeSelector() {
       closeModeMenu();
     }
   });
-  
+
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') closeModeMenu();
   });
-  
-  updateModeChip();
-  renderModeMenu();
-  loadAvailableRoutes();
+
+  updateModelChip();
+  renderModelMenu();
 }
+
+/* ================================================================ */
+/*                            附件                                   */
+/* ================================================================ */
 
 function updateAttachmentBar() {
   const bar = document.getElementById('attachmentBar');
   if (!bar) return;
-  
+
   bar.innerHTML = '';
   bar.classList.toggle('has-files', selectedFiles.length > 0);
-  
+
   selectedFiles.forEach((path, i) => {
     const name = path.split(/[/\\]/).pop();
     const item = document.createElement('span');
@@ -275,49 +321,31 @@ function updateAttachmentBar() {
 
 async function handleFileUpload() {
   const tauri = ensureTauriCompat();
-  console.log('开始选择文件...');
-  console.log('Tauri 可用:', !!tauri);
-  console.log('Tauri dialog 可用:', !!(tauri && tauri.dialog));
-  
   try {
     if (tauri) {
-      console.log('在 Tauri 环境中运行');
-      
       if (tauri.dialog && typeof tauri.dialog.open === 'function') {
-        console.log('使用 Tauri 文件对话框...');
         try {
           const files = await tauri.dialog.open({
             multiple: true,
-            filters: [
-              {
-                name: 'All Files',
-                extensions: ['*']
-              }
-            ],
+            filters: [{ name: 'All Files', extensions: ['*'] }],
             defaultPath: '',
             title: '选择文件',
             directory: false
           });
-          
-          console.log('Tauri dialog 返回:', files);
-          
+
           if (files && (Array.isArray(files) ? files.length > 0 : files)) {
             const filePaths = Array.isArray(files) ? files : [files];
-            console.log('文件路径数组:', filePaths);
             selectedFiles = filePaths;
             updateAttachmentBar();
-            console.log('文件选择成功，路径:', selectedFiles);
           }
         } catch (dialogError) {
           console.error('Tauri 对话框失败:', dialogError);
           document.getElementById('fileInput').click();
         }
       } else {
-        console.log('Tauri dialog 不可用，使用原生文件输入...');
         document.getElementById('fileInput').click();
       }
     } else {
-      console.log('不在 Tauri 环境中，使用原生文件输入...');
       document.getElementById('fileInput').click();
     }
   } catch (error) {
@@ -328,108 +356,11 @@ async function handleFileUpload() {
 
 function handleNativeFileUpload(event) {
   const files = event.target.files;
-  console.log('原生文件输入返回:', files);
-  
   if (files.length > 0) {
-    const filePaths = Array.from(files).map(file => {
-      const path = file.path || file.fullPath || file.name;
-      console.log('文件信息:', {
-        name: file.name,
-        path: file.path,
-        fullPath: file.fullPath,
-        webkitRelativePath: file.webkitRelativePath,
-        finalPath: path
-      });
-      return path;
-    });
-    
-    console.log('文件路径数组（原生）:', filePaths);
+    const filePaths = Array.from(files).map(file => file.path || file.fullPath || file.name);
     selectedFiles = filePaths;
     updateAttachmentBar();
-    console.log('原生文件选择成功，路径:', selectedFiles);
   }
-}
-
-function openTableWindow(tableDataUrl) {
-  const tableWindow = window.open(
-    tableDataUrl,
-    '_blank'
-  );
-  
-  if (!tableWindow) {
-    alert('请允许弹出窗口以查看表格数据');
-  }
-}
-
-let statusHideTimeout = null;
-let lastBackendStatus = null;
-
-const STATUS_META = {
-  online:     { icon: 'dot',     title: '后端已连接',       showAction: false },
-  offline:    { icon: 'dot',     title: '后端未连接',       showAction: true  },
-  warning:    { icon: 'dot',     title: '后端状态异常',     showAction: true  },
-  restarting: { icon: 'spinner', title: '正在重启后端…',    showAction: false },
-  error:      { icon: 'dot',     title: '后端检测出错',     showAction: true  },
-  checking:   { icon: 'spinner', title: '正在检查后端状态…', showAction: false },
-};
-
-function paintStatus(state, text) {
-  const statusDiv = document.getElementById('backend-status');
-  if (!statusDiv) return;
-  const meta = STATUS_META[state] || STATUS_META.error;
-  
-  statusDiv.className = `status ${state}`;
-  statusDiv.innerHTML = '';
-  
-  if (meta.icon === 'spinner') {
-    const spin = document.createElement('span');
-    spin.className = 'status-spinner';
-    statusDiv.appendChild(spin);
-  } else {
-    const dot = document.createElement('span');
-    dot.className = 'status-dot';
-    statusDiv.appendChild(dot);
-  }
-  
-  const label = document.createElement('span');
-  label.className = 'status-text';
-  label.textContent = text || meta.title;
-  statusDiv.appendChild(label);
-  
-  if (meta.showAction) {
-    const action = document.createElement('button');
-    action.className = 'status-action';
-    action.type = 'button';
-    action.textContent = '去设置';
-    action.onclick = (e) => {
-      e.stopPropagation();
-      requestOpenSettings();
-    };
-    statusDiv.appendChild(action);
-  }
-}
-
-function showStatus(state, text, autoHideMs) {
-  const statusDiv = document.getElementById('backend-status');
-  if (!statusDiv) return;
-  
-  paintStatus(state, text);
-  statusDiv.classList.remove('hidden');
-  
-  if (statusHideTimeout) {
-    clearTimeout(statusHideTimeout);
-    statusHideTimeout = null;
-  }
-  if (autoHideMs && autoHideMs > 0) {
-    statusHideTimeout = setTimeout(() => {
-      statusDiv.classList.add('hidden');
-    }, autoHideMs);
-  }
-}
-
-function hideStatus() {
-  const statusDiv = document.getElementById('backend-status');
-  if (statusDiv) statusDiv.classList.add('hidden');
 }
 
 function requestOpenSettings() {
@@ -447,19 +378,9 @@ function setSendEnabled(enabled) {
   if (sendBtn) sendBtn.disabled = !enabled;
 }
 
-// AI 现在为原生 Rust 实现，始终可用（除非未配置任何模型）。
-// 已移除 Python 后端状态检测逻辑。
-function checkBackendStatus() {
-  // 保持发送按钮可用
-  setSendEnabled(true);
-  // 如需，可在此扩展 AI 健康检查（例如调用一个轻量 ping）
-}
-
 /* ================================================================ */
 /*                        Markdown 渲染                              */
 /* ================================================================ */
-/* 每条 AI 消息独立控制是否按 Markdown 渲染；不存在全局开关。         */
-/* 通过 .ai-content[data-md] 读取当前模式：'1' 渲染、'0' 原文。       */
 
 function escapeHtml(text) {
   return String(text)
@@ -472,31 +393,31 @@ function escapeHtml(text) {
 
 function renderMarkdown(src) {
   if (!src) return '';
-  
+
   const codeBlocks = [];
   const inlineCodes = [];
-  
+
   let s = src.replace(/\r\n/g, '\n');
-  
+
   s = s.replace(/```([\w-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
     const idx = codeBlocks.length;
     codeBlocks.push({ lang: (lang || '').trim(), code: code.replace(/\n$/, '') });
     return `\x00CB${idx}\x00`;
   });
-  
+
   s = s.replace(/`([^`\n]+?)`/g, (_, code) => {
     const idx = inlineCodes.length;
     inlineCodes.push(code);
     return `\x00IC${idx}\x00`;
   });
-  
+
   s = escapeHtml(s);
-  
+
   const lines = s.split('\n');
   const out = [];
   let i = 0;
   let paragraph = [];
-  
+
   const flushParagraph = () => {
     if (paragraph.length) {
       const p = paragraph.join('\n');
@@ -504,7 +425,7 @@ function renderMarkdown(src) {
       paragraph = [];
     }
   };
-  
+
   function inlineFormat(t) {
     t = t.replace(/\*\*([^\*\n]+?)\*\*/g, '<strong>$1</strong>');
     t = t.replace(/__([^_\n]+?)__/g, '<strong>$1</strong>');
@@ -516,17 +437,17 @@ function renderMarkdown(src) {
     });
     return t;
   }
-  
+
   while (i < lines.length) {
     const line = lines[i];
     const trimmed = line.trim();
-    
+
     if (trimmed === '') {
       flushParagraph();
       i++;
       continue;
     }
-    
+
     const h = trimmed.match(/^(#{1,6})\s+(.+)$/);
     if (h) {
       flushParagraph();
@@ -535,14 +456,14 @@ function renderMarkdown(src) {
       i++;
       continue;
     }
-    
+
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
       flushParagraph();
       out.push('<hr>');
       i++;
       continue;
     }
-    
+
     if (/^>\s?/.test(trimmed)) {
       flushParagraph();
       const block = [];
@@ -553,7 +474,7 @@ function renderMarkdown(src) {
       out.push(`<blockquote>${inlineFormat(block.join('<br>'))}</blockquote>`);
       continue;
     }
-    
+
     const isUl = /^[-*+]\s+/.test(trimmed);
     const isOl = /^\d+\.\s+/.test(trimmed);
     if (isUl || isOl) {
@@ -573,7 +494,7 @@ function renderMarkdown(src) {
       out.push(`<${tag}>${items.join('')}</${tag}>`);
       continue;
     }
-    
+
     if (trimmed.includes('|') && i + 1 < lines.length && /^\s*\|?[\s:\-|]+\|?\s*$/.test(lines[i + 1]) && lines[i + 1].includes('-')) {
       flushParagraph();
       const headerCells = line.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
@@ -596,18 +517,18 @@ function renderMarkdown(src) {
       out.push(table);
       continue;
     }
-    
+
     paragraph.push(line);
     i++;
   }
   flushParagraph();
-  
+
   let html = out.join('\n');
-  
+
   html = html.replace(/\x00IC(\d+)\x00/g, (_, idx) => {
     return `<code class="md-inline">${escapeHtml(inlineCodes[parseInt(idx, 10)])}</code>`;
   });
-  
+
   html = html.replace(/\x00CB(\d+)\x00/g, (_, idx) => {
     const { lang, code } = codeBlocks[parseInt(idx, 10)];
     const langLabel = lang || 'text';
@@ -621,7 +542,7 @@ function renderMarkdown(src) {
       `</pre>`
     );
   });
-  
+
   return html;
 }
 
@@ -666,7 +587,7 @@ async function copyToClipboard(text) {
   }
 }
 
-function flashCopied(btn, labelEl, okText = '已复制', failText = '复制失败') {
+function flashCopied(btn, labelEl, okText = '已复制') {
   btn.classList.add('copied');
   const original = labelEl ? labelEl.textContent : '';
   if (labelEl) labelEl.textContent = okText;
@@ -691,14 +612,14 @@ function makeCopyButton(getText) {
   btn.type = 'button';
   btn.className = 'msg-action-btn';
   btn.title = '复制内容';
-  
+
   const icon = document.createElement('span');
   icon.innerHTML = COPY_ICON_SVG;
   const label = document.createElement('span');
   label.textContent = '复制';
   btn.appendChild(icon);
   btn.appendChild(label);
-  
+
   btn.addEventListener('click', async (e) => {
     e.stopPropagation();
     const text = getText();
@@ -711,7 +632,7 @@ function makeCopyButton(getText) {
       flashCopied(btn, label, '复制失败');
     }
   });
-  
+
   return btn;
 }
 
@@ -720,7 +641,7 @@ function makeMarkdownToggleButton(contentEl) {
   btn.type = 'button';
   btn.className = 'msg-action-btn md-toggle';
   btn.title = '切换 Markdown 渲染 / 原文';
-  
+
   const icon = document.createElement('span');
   icon.innerHTML = (
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
@@ -733,7 +654,7 @@ function makeMarkdownToggleButton(contentEl) {
   const label = document.createElement('span');
   btn.appendChild(icon);
   btn.appendChild(label);
-  
+
   const syncLabel = () => {
     const isMd = isAiContentMarkdown(contentEl);
     label.textContent = isMd ? 'Markdown' : '原文';
@@ -741,7 +662,7 @@ function makeMarkdownToggleButton(contentEl) {
     btn.setAttribute('aria-pressed', isMd ? 'true' : 'false');
   };
   syncLabel();
-  
+
   btn.addEventListener('click', (e) => {
     e.stopPropagation();
     const next = isAiContentMarkdown(contentEl) ? '0' : '1';
@@ -750,7 +671,7 @@ function makeMarkdownToggleButton(contentEl) {
     syncLabel();
     autoScrollToBottom();
   });
-  
+
   return btn;
 }
 
@@ -778,12 +699,19 @@ function isNearBottom(el, threshold = 80) {
   if (!el) return true;
   return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
 }
+function updateScrollBottomBtn() {
+  const el = getChatScrollEl();
+  const btn = document.getElementById('scrollBottomBtn');
+  if (!el || !btn) return;
+  btn.classList.toggle('show', !isNearBottom(el, 160));
+}
 function autoScrollToBottom(force = false) {
   const el = getChatScrollEl();
   if (!el) return;
   if (force || userStickyAtBottom) {
     el.scrollTop = el.scrollHeight;
   }
+  updateScrollBottomBtn();
 }
 function initAutoScroll() {
   const el = getChatScrollEl();
@@ -791,7 +719,10 @@ function initAutoScroll() {
   userStickyAtBottom = true;
   el.addEventListener('scroll', () => {
     userStickyAtBottom = isNearBottom(el);
+    updateScrollBottomBtn();
   }, { passive: true });
+  const btn = document.getElementById('scrollBottomBtn');
+  if (btn) btn.onclick = () => { userStickyAtBottom = true; autoScrollToBottom(true); };
 }
 
 document.addEventListener('click', (e) => {
@@ -811,154 +742,1213 @@ document.addEventListener('click', (e) => {
   });
 });
 
-async function send() {
-  const prompt = document.getElementById("prompt").value;
-  const messages = document.getElementById("messages");
-  
-  if (!prompt.trim()) return;
+/* ================================================================ */
+/*                         会话存储层                                 */
+/* ================================================================ */
+/* 优先走 Rust 后端（持久化到可迁移的数据目录）；非 Tauri 环境降级到    */
+/* localStorage，保证开发/浏览态也能用。conversations 始终是内存里的     */
+/* 唯一真相，后端按 id 做 upsert / 删除。                              */
 
-  const userMsg = document.createElement("div");
-  userMsg.className = "msg user";
-  const userContent = document.createElement("div");
-  userContent.className = "msg-content";
-  userContent.textContent = prompt;
-  userMsg.appendChild(userContent);
-  addCopyActionRow(userMsg, () => prompt);
-  messages.appendChild(userMsg);
-  
+const LS_KEY = 'aigo_chat_sessions';
+const MAX_CONTEXT_MESSAGES = 24;   // 发送给模型的最多历史条数（含本轮）
+
+let conversations = [];
+let currentId = null;
+let sending = false;
+let archivedCollapsed = true;
+let currentStreamId = null;   // 进行中流式请求的 sid（用于停止）
+let activeTurn = null;        // 当前回合的控制句柄 { stop }
+
+const SEND_ICON_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>';
+const STOP_ICON_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>';
+
+function setComposerSending(on) {
+  const btn = document.getElementById('sendBtn');
+  if (!btn) return;
+  btn.classList.toggle('stopping', on);
+  btn.title = on ? '停止生成' : '发送';
+  btn.innerHTML = on ? STOP_ICON_SVG : SEND_ICON_SVG;
+}
+
+// 发送按钮在生成中变为「停止」
+function onSendButton() {
+  if (sending) {
+    if (activeTurn && typeof activeTurn.stop === 'function') activeTurn.stop();
+  } else {
+    send();
+  }
+}
+
+function genId() {
+  if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+    return window.crypto.randomUUID();
+  }
+  return 'c-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+}
+
+function backendInvoke() {
+  return getTauriApi().invoke;
+}
+
+function normalizeMessage(m) {
+  const msg = {
+    role: m.role === 'user' ? 'user' : 'assistant',
+    content: typeof m.content === 'string' ? m.content : '',
+    ts: m.ts || Date.now(),
+    error: !!m.error,
+  };
+  if (m.model) msg.model = m.model;
+  if (m.profileId || m.profile_id) msg.profileId = m.profileId || m.profile_id;
+  return msg;
+}
+
+function normalizeSession(s) {
+  return {
+    id: s.id || genId(),
+    title: typeof s.title === 'string' ? s.title : '',
+    createdAt: s.createdAt || s.created_at || Date.now(),
+    updatedAt: s.updatedAt || s.updated_at || s.createdAt || Date.now(),
+    archived: !!s.archived,
+    pinned: !!s.pinned,
+    model: typeof s.model === 'string' ? s.model : 'auto',
+    system: typeof s.system === 'string' ? s.system : '',
+    messages: Array.isArray(s.messages) ? s.messages.map(normalizeMessage) : [],
+  };
+}
+
+// 落盘前去掉以 `_` 开头的内存态字段（如 _persisted），避免污染存储文件。
+function sessionPayload(s) {
+  return {
+    id: s.id,
+    title: s.title || '',
+    createdAt: s.createdAt,
+    updatedAt: s.updatedAt,
+    archived: !!s.archived,
+    pinned: !!s.pinned,
+    model: s.model || 'auto',
+    system: s.system || '',
+    messages: (s.messages || []).map(m => {
+      const out = {
+        role: m.role === 'user' ? 'user' : 'assistant',
+        content: m.content || '',
+        ts: m.ts || Date.now(),
+        error: !!m.error,
+      };
+      if (m.model) out.model = m.model;
+      if (m.profileId) out.profileId = m.profileId;
+      return out;
+    }),
+  };
+}
+
+function lsWriteAll() {
+  try { localStorage.setItem(LS_KEY, JSON.stringify(conversations.map(sessionPayload))); } catch (e) {}
+}
+
+async function storeLoadAll() {
+  const invoke = backendInvoke();
+  if (invoke) {
+    try {
+      const arr = await invoke('chat_load_sessions');
+      return Array.isArray(arr) ? arr.map(normalizeSession) : [];
+    } catch (e) {
+      log('加载会话失败: ' + e, true);
+    }
+  }
+  try {
+    const arr = JSON.parse(localStorage.getItem(LS_KEY) || '[]');
+    return Array.isArray(arr) ? arr.map(normalizeSession) : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+async function storeSaveSession(session) {
+  const invoke = backendInvoke();
+  if (invoke) {
+    try { await invoke('chat_save_session', { session: sessionPayload(session) }); return; }
+    catch (e) { log('保存会话失败: ' + e, true); }
+  }
+  lsWriteAll();
+}
+
+async function storeDeleteSession(id) {
+  const invoke = backendInvoke();
+  if (invoke) {
+    try { await invoke('chat_delete_session', { id }); return; }
+    catch (e) { log('删除会话失败: ' + e, true); }
+  }
+  lsWriteAll();
+}
+
+async function storeClearAll() {
+  const invoke = backendInvoke();
+  if (invoke) {
+    try { await invoke('chat_clear_sessions'); return; }
+    catch (e) { log('清空会话失败: ' + e, true); }
+  }
+  try { localStorage.removeItem(LS_KEY); } catch (e) {}
+}
+
+/* ================================================================ */
+/*                         会话逻辑                                   */
+/* ================================================================ */
+
+function currentSession() {
+  return conversations.find(c => c.id === currentId) || null;
+}
+
+function deriveTitle(text) {
+  const firstLine = String(text || '').split('\n').map(s => s.trim()).find(Boolean) || '';
+  const clean = firstLine.replace(/\s+/g, ' ').trim();
+  if (!clean) return '新对话';
+  return clean.length > 40 ? clean.slice(0, 40) + '…' : clean;
+}
+
+function relativeTime(ts) {
+  const now = Date.now();
+  const diff = Math.max(0, now - ts);
+  const min = 60 * 1000, hour = 60 * min, day = 24 * hour;
+  if (diff < min) return '刚刚';
+  if (diff < hour) return Math.floor(diff / min) + ' 分钟前';
+  if (diff < day) return Math.floor(diff / hour) + ' 小时前';
+  if (diff < 7 * day) return Math.floor(diff / day) + ' 天前';
+  const d = new Date(ts);
+  const y = d.getFullYear(), m = d.getMonth() + 1, dd = d.getDate();
+  const cur = new Date();
+  return (y === cur.getFullYear() ? '' : y + '/') + m + '/' + dd;
+}
+
+function newConversation(opts = {}) {
+  // 若当前已经是一个空白未发消息的会话，直接复用，避免堆叠空对话
+  const cur = currentSession();
+  if (cur && cur.messages.length === 0 && !cur.archived) {
+    currentId = cur.id;
+    renderAll();
+    if (opts.focus !== false) focusComposer();
+    return;
+  }
+  const s = normalizeSession({ id: genId(), title: '', createdAt: Date.now(), updatedAt: Date.now() });
+  conversations.unshift(s);
+  currentId = s.id;
+  renderAll();
+  if (opts.focus !== false) focusComposer();
+}
+
+function switchConversation(id) {
+  if (id === currentId) return;
+  // 离开一个从未发消息的空会话时把它丢弃（除非已归档/已持久化有内容）
+  const leaving = currentSession();
+  if (leaving && leaving.id !== id && leaving.messages.length === 0 && !leaving._persisted) {
+    conversations = conversations.filter(c => c.id !== leaving.id);
+  }
+  currentId = id;
   userStickyAtBottom = true;
+  renderAll();
   autoScrollToBottom(true);
-  
-  const ai = document.createElement("div");
-  ai.className = "msg ai";
-  messages.appendChild(ai);
-  
-  document.getElementById("prompt").value = "";
-  const textarea = document.getElementById("prompt");
-  textarea.style.height = 'auto';
-  
-  log(`发送消息: ${prompt}`);
-  if (selectedFiles.length > 0) {
-    log(`携带文件: ${selectedFiles.join(', ')}`);
+}
+
+function focusComposer() {
+  const ta = document.getElementById('prompt');
+  if (ta) setTimeout(() => ta.focus(), 0);
+}
+
+async function renameConversation(id, title) {
+  const s = conversations.find(c => c.id === id);
+  if (!s) return;
+  const next = (title || '').trim();
+  s.title = next || s.title || '新对话';
+  s.updatedAt = Date.now();
+  await storeSaveSession(s);
+  renderSidebar();
+  if (id === currentId) renderTopbar();
+}
+
+async function toggleArchive(id) {
+  const s = conversations.find(c => c.id === id);
+  if (!s) return;
+  s.archived = !s.archived;
+  s.updatedAt = Date.now();
+  if (s.archived) { s.pinned = false; archivedCollapsed = false; }
+  await storeSaveSession(s);
+  renderAll();
+}
+
+async function togglePin(id) {
+  const s = conversations.find(c => c.id === id);
+  if (!s) return;
+  s.pinned = !s.pinned;
+  if (s.pinned) s.archived = false;
+  await storeSaveSession(s);
+  renderAll();
+  toast(s.pinned ? '已置顶' : '已取消置顶');
+}
+
+// 导出当前对话为 Markdown，复制到剪贴板（不依赖文件系统插件，最稳）
+async function exportConversationMarkdown() {
+  const s = currentSession();
+  if (!s || s.messages.length === 0) { toast('当前对话还没有内容'); return; }
+  const lines = [];
+  lines.push('# ' + (s.title || '对话'));
+  lines.push('');
+  if (s.system && s.system.trim()) {
+    lines.push('> 系统提示词：' + s.system.trim().replace(/\n/g, ' '));
+    lines.push('');
+  }
+  s.messages.forEach(m => {
+    if (m.error) return;
+    if (m.role === 'user') {
+      lines.push('## 🧑 我');
+    } else {
+      lines.push('## 🤖 AI' + (m.model ? '（' + m.model + '）' : ''));
+    }
+    lines.push('');
+    lines.push(m.content || '');
+    lines.push('');
+  });
+  const md = lines.join('\n');
+  const ok = await copyToClipboard(md);
+  toast(ok ? '已复制为 Markdown' : '复制失败');
+}
+
+// 删除单条消息：删用户消息时连带其下一条回答一起删
+async function deleteMessage(msg) {
+  const s = currentSession();
+  if (!s) return;
+  const idx = s.messages.indexOf(msg);
+  if (idx < 0) return;
+  let removeCount = 1;
+  if (msg.role === 'user' && s.messages[idx + 1] && s.messages[idx + 1].role === 'assistant') {
+    removeCount = 2;
+  }
+  s.messages.splice(idx, removeCount);
+  s.updatedAt = Date.now();
+  await storeSaveSession(s);
+  renderConversation();
+  renderSidebar();
+  renderTopbar();
+}
+
+// 编辑某条用户消息并基于它重新发送：其后的消息（旧回答/后续轮次）会被替换
+async function editUserMessage(msg) {
+  if (sending) return;
+  const s = currentSession();
+  if (!s) return;
+  const idx = s.messages.indexOf(msg);
+  if (idx < 0) return;
+  const val = await promptModal(
+    '编辑并重新发送',
+    '修改后会基于这条消息重新生成回答，其后的消息将被替换。Ctrl/Cmd + Enter 保存。',
+    msg.content || ''
+  );
+  if (val === null) return;
+  const text = val.trim();
+  if (!text) return;
+  msg.content = text;
+  s.messages.splice(idx + 1);
+  if (idx === 0) s.title = deriveTitle(text);
+  s.updatedAt = Date.now();
+  await storeSaveSession(s);
+  renderConversation();
+  renderSidebar();
+  renderTopbar();
+  await runAssistantTurn(s, null);
+}
+
+async function deleteConversation(id) {
+  const ok = await confirmDialog('删除这个对话？', '删除后无法恢复。');
+  if (!ok) return;
+  const wasCurrent = id === currentId;
+  conversations = conversations.filter(c => c.id !== id);
+  await storeDeleteSession(id);
+  if (wasCurrent) {
+    const next = conversations.find(c => !c.archived) || conversations[0];
+    if (next) {
+      currentId = next.id;
+    } else {
+      newConversation({ focus: false });
+      return;
+    }
+  }
+  renderAll();
+}
+
+async function clearAllConversations() {
+  const ok = await confirmDialog('清空全部对话历史？', '所有进行中与已归档的对话都会被永久删除。');
+  if (!ok) return;
+  conversations = [];
+  await storeClearAll();
+  newConversation({ focus: false });
+}
+
+/* ================================================================ */
+/*                         自定义确认弹窗                              */
+/* ================================================================ */
+
+function confirmDialog(title, message) {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'confirm-overlay';
+    overlay.innerHTML =
+      '<div class="confirm-box" role="dialog" aria-modal="true">' +
+        '<div class="confirm-title"></div>' +
+        '<div class="confirm-msg"></div>' +
+        '<div class="confirm-actions">' +
+          '<button type="button" class="confirm-btn cancel">取消</button>' +
+          '<button type="button" class="confirm-btn ok">确认</button>' +
+        '</div>' +
+      '</div>';
+    overlay.querySelector('.confirm-title').textContent = title || '确认操作';
+    overlay.querySelector('.confirm-msg').textContent = message || '';
+    document.body.appendChild(overlay);
+    requestAnimationFrame(() => overlay.classList.add('show'));
+
+    const close = (val) => {
+      overlay.classList.remove('show');
+      setTimeout(() => { if (overlay.parentNode) overlay.parentNode.removeChild(overlay); }, 180);
+      document.removeEventListener('keydown', onKey);
+      resolve(val);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') close(false);
+      if (e.key === 'Enter') close(true);
+    };
+    overlay.querySelector('.cancel').onclick = () => close(false);
+    overlay.querySelector('.ok').onclick = () => close(true);
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) close(false); });
+    document.addEventListener('keydown', onKey);
+    setTimeout(() => { const ok = overlay.querySelector('.ok'); if (ok) ok.focus(); }, 30);
+  });
+}
+
+// 多行输入弹窗（系统提示词等）。返回输入字符串；取消返回 null。
+function promptModal(title, message, initialValue, placeholder) {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'confirm-overlay';
+    overlay.innerHTML =
+      '<div class="confirm-box modal-box" role="dialog" aria-modal="true">' +
+        '<div class="confirm-title"></div>' +
+        '<div class="confirm-msg"></div>' +
+        '<textarea class="modal-textarea"></textarea>' +
+        '<div class="confirm-actions">' +
+          '<button type="button" class="confirm-btn cancel">取消</button>' +
+          '<button type="button" class="confirm-btn primary ok">保存</button>' +
+        '</div>' +
+      '</div>';
+    overlay.querySelector('.confirm-title').textContent = title || '';
+    const msgEl = overlay.querySelector('.confirm-msg');
+    if (message) msgEl.textContent = message; else msgEl.style.display = 'none';
+    const ta = overlay.querySelector('.modal-textarea');
+    ta.value = initialValue || '';
+    if (placeholder) ta.placeholder = placeholder;
+    document.body.appendChild(overlay);
+    requestAnimationFrame(() => overlay.classList.add('show'));
+
+    const close = (val) => {
+      overlay.classList.remove('show');
+      setTimeout(() => { if (overlay.parentNode) overlay.parentNode.removeChild(overlay); }, 180);
+      document.removeEventListener('keydown', onKey);
+      resolve(val);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') close(null);
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) close(ta.value);
+    };
+    overlay.querySelector('.cancel').onclick = () => close(null);
+    overlay.querySelector('.ok').onclick = () => close(ta.value);
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) close(null); });
+    document.addEventListener('keydown', onKey);
+    setTimeout(() => { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }, 30);
+  });
+}
+
+let toastTimer = null;
+function toast(message) {
+  let el = document.getElementById('aigoToast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'aigoToast';
+    el.className = 'toast';
+    document.body.appendChild(el);
+  }
+  el.textContent = message;
+  requestAnimationFrame(() => el.classList.add('show'));
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.classList.remove('show'); }, 2200);
+}
+
+async function editSystemPrompt() {
+  const s = currentSession();
+  if (!s) return;
+  const val = await promptModal(
+    '系统提示词 / 角色设定',
+    '为本对话设定 AI 的身份、风格或约束（留空则不使用）。Ctrl/Cmd + Enter 保存。',
+    s.system || '',
+    '例如：你是一名资深后端工程师，回答简洁、给可运行示例…'
+  );
+  if (val === null) return;
+  s.system = val.trim();
+  s.updatedAt = Date.now();
+  await storeSaveSession(s);
+  renderTopbar();
+  toast(s.system ? '已更新系统提示词' : '已清除系统提示词');
+}
+
+/* ================================================================ */
+/*                         侧栏渲染                                   */
+/* ================================================================ */
+
+const ICON_RENAME = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>';
+const ICON_ARCHIVE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg>';
+const ICON_UNARCHIVE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><path d="M12 17V11"/><polyline points="9 14 12 11 15 14"/></svg>';
+const ICON_DELETE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>';
+const ICON_PIN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14l-1.7-2.5a2 2 0 0 1-.3-1V5a1 1 0 0 1 1-1h.5a1 1 0 0 0 0-2H5.5a1 1 0 0 0 0 2H6a1 1 0 0 1 1 1v8.5a2 2 0 0 1-.3 1L5 17z"/></svg>';
+const ICON_EXPORT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+const ICON_SYSTEM = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v1a3 3 0 0 0 0 6 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0 0-6V5a3 3 0 0 0-3-3z"/></svg>';
+const ICON_EDIT = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
+
+function matchesQuery(s, q) {
+  if (!q) return true;
+  const hay = (s.title + ' ' + s.messages.map(m => m.content).join(' ')).toLowerCase();
+  return hay.includes(q);
+}
+
+function buildConvItem(s) {
+  const item = document.createElement('div');
+  item.className = 'conv-item' + (s.id === currentId ? ' active' : '') + (s.archived ? ' archived' : '') + (s.pinned ? ' pinned' : '');
+  item.dataset.id = s.id;
+
+  const dot = document.createElement('span');
+  dot.className = 'conv-item-dot';
+
+  const body = document.createElement('div');
+  body.className = 'conv-item-body';
+  const title = document.createElement('div');
+  title.className = 'conv-item-title';
+  title.textContent = s.title || (s.messages.length ? deriveTitle(s.messages[0].content) : '新对话');
+  const meta = document.createElement('div');
+  meta.className = 'conv-item-meta';
+  const count = s.messages.filter(m => m.role === 'user').length;
+  meta.textContent = relativeTime(s.updatedAt) + (count ? ' · ' + count + ' 问' : ' · 空对话');
+  body.appendChild(title);
+  body.appendChild(meta);
+
+  const actions = document.createElement('div');
+  actions.className = 'conv-item-actions';
+
+  const renameBtn = document.createElement('button');
+  renameBtn.className = 'mini-btn';
+  renameBtn.title = '重命名';
+  renameBtn.innerHTML = ICON_RENAME;
+  renameBtn.onclick = (e) => { e.stopPropagation(); startInlineRename(item, s); };
+
+  const pinBtn = document.createElement('button');
+  pinBtn.className = 'mini-btn' + (s.pinned ? ' active' : '');
+  pinBtn.title = s.pinned ? '取消置顶' : '置顶';
+  pinBtn.innerHTML = ICON_PIN;
+  pinBtn.onclick = (e) => { e.stopPropagation(); togglePin(s.id); };
+
+  const archBtn = document.createElement('button');
+  archBtn.className = 'mini-btn';
+  archBtn.title = s.archived ? '取消归档' : '归档';
+  archBtn.innerHTML = s.archived ? ICON_UNARCHIVE : ICON_ARCHIVE;
+  archBtn.onclick = (e) => { e.stopPropagation(); toggleArchive(s.id); };
+
+  const delBtn = document.createElement('button');
+  delBtn.className = 'mini-btn danger';
+  delBtn.title = '删除';
+  delBtn.innerHTML = ICON_DELETE;
+  delBtn.onclick = (e) => { e.stopPropagation(); deleteConversation(s.id); };
+
+  actions.appendChild(renameBtn);
+  if (!s.archived) actions.appendChild(pinBtn);
+  actions.appendChild(archBtn);
+  actions.appendChild(delBtn);
+
+  item.appendChild(dot);
+  item.appendChild(body);
+  item.appendChild(actions);
+
+  item.onclick = () => switchConversation(s.id);
+  return item;
+}
+
+function startInlineRename(item, s) {
+  const body = item.querySelector('.conv-item-body');
+  if (!body) return;
+  const titleEl = body.querySelector('.conv-item-title');
+  const input = document.createElement('input');
+  input.className = 'conv-rename-input';
+  input.value = s.title || titleEl.textContent;
+  input.maxLength = 80;
+  body.replaceChild(input, titleEl);
+  input.focus();
+  input.select();
+  let done = false;
+  const commit = (save) => {
+    if (done) return;
+    done = true;
+    if (save) renameConversation(s.id, input.value);
+    else renderSidebar();
+  };
+  input.onclick = (e) => e.stopPropagation();
+  input.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === 'Enter') { e.preventDefault(); commit(true); }
+    if (e.key === 'Escape') { e.preventDefault(); commit(false); }
+  };
+  input.onblur = () => commit(true);
+}
+
+function renderSidebar() {
+  const list = document.getElementById('convList');
+  if (!list) return;
+  const q = (document.getElementById('convSearch')?.value || '').trim().toLowerCase();
+
+  const byRecent = (a, b) => b.updatedAt - a.updatedAt;
+  const pinned = conversations.filter(c => !c.archived && c.pinned && matchesQuery(c, q)).sort(byRecent);
+  const active = conversations.filter(c => !c.archived && !c.pinned && matchesQuery(c, q)).sort(byRecent);
+  const archived = conversations.filter(c => c.archived && matchesQuery(c, q)).sort(byRecent);
+
+  list.innerHTML = '';
+
+  if (pinned.length === 0 && active.length === 0 && archived.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'conv-empty';
+    empty.textContent = q ? '没有匹配的对话' : '还没有对话，点击「新建对话」开始吧。';
+    list.appendChild(empty);
   }
 
-  // 显示「正在思考」占位骨架
+  if (pinned.length) {
+    const label = document.createElement('div');
+    label.className = 'conv-group-label';
+    label.innerHTML = '<span>置顶</span>';
+    list.appendChild(label);
+    pinned.forEach(s => list.appendChild(buildConvItem(s)));
+    if (active.length) {
+      const lab2 = document.createElement('div');
+      lab2.className = 'conv-group-label';
+      lab2.innerHTML = '<span>全部对话</span>';
+      list.appendChild(lab2);
+    }
+  }
+
+  active.forEach(s => list.appendChild(buildConvItem(s)));
+
+  if (archived.length) {
+    const label = document.createElement('div');
+    label.className = 'conv-group-label clickable' + (archivedCollapsed ? ' collapsed' : '');
+    label.innerHTML =
+      '<span class="arch-chev"><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></span>' +
+      '<span>已归档</span>' +
+      '<span class="arch-count">' + archived.length + '</span>';
+    label.onclick = () => { archivedCollapsed = !archivedCollapsed; renderSidebar(); };
+    list.appendChild(label);
+    if (!archivedCollapsed) {
+      archived.forEach(s => list.appendChild(buildConvItem(s)));
+    }
+  }
+
+  const pill = document.getElementById('convCountPill');
+  if (pill) pill.textContent = String(conversations.length);
+}
+
+/* ================================================================ */
+/*                         顶栏渲染 + 菜单                            */
+/* ================================================================ */
+
+function renderTopbar() {
+  const s = currentSession();
+  const titleEl = document.getElementById('topbarTitle');
+  const subEl = document.getElementById('topbarSub');
+  const badge = document.getElementById('archivedBadge');
+  const sysBadge = document.getElementById('systemBadge');
+  if (!s) return;
+
+  const title = s.title || (s.messages.length ? deriveTitle(s.messages[0].content) : '新对话');
+  if (titleEl) titleEl.textContent = title;
+
+  if (subEl) {
+    if (s.messages.length === 0) {
+      subEl.textContent = '发送第一条消息开始对话';
+    } else {
+      const qa = s.messages.filter(m => m.role === 'user').length;
+      subEl.textContent = qa + ' 轮 · 更新于 ' + relativeTime(s.updatedAt);
+    }
+  }
+  if (badge) badge.style.display = s.archived ? 'inline-flex' : 'none';
+  if (sysBadge) sysBadge.style.display = (s.system && s.system.trim()) ? 'inline-flex' : 'none';
+}
+
+function buildTopbarMenu() {
+  const menu = document.getElementById('topbarMenu');
+  if (!menu) return;
+  const s = currentSession();
+  menu.style.right = '0';
+  menu.style.top = 'calc(100% + 8px)';
+  menu.innerHTML = '';
+
+  const mk = (label, icon, cls, fn) => {
+    const it = document.createElement('div');
+    it.className = 'popover-item' + (cls ? ' ' + cls : '');
+    it.innerHTML = icon + '<span>' + label + '</span>';
+    it.onclick = () => { closeTopbarMenu(); fn(); };
+    return it;
+  };
+
+  menu.appendChild(mk('重命名对话', ICON_RENAME, '', () => startTopbarRename()));
+  menu.appendChild(mk(s && s.system && s.system.trim() ? '编辑系统提示词' : '设置系统提示词', ICON_SYSTEM, '', () => editSystemPrompt()));
+  if (s) {
+    menu.appendChild(mk(s.pinned ? '取消置顶' : '置顶对话', ICON_PIN, '', () => togglePin(s.id)));
+    menu.appendChild(mk(s.archived ? '取消归档' : '归档对话', s.archived ? ICON_UNARCHIVE : ICON_ARCHIVE, '', () => toggleArchive(s.id)));
+  }
+  menu.appendChild(mk('复制为 Markdown', ICON_EXPORT, '', () => exportConversationMarkdown()));
+  const sep = document.createElement('div');
+  sep.className = 'popover-sep';
+  menu.appendChild(sep);
+  if (s) menu.appendChild(mk('删除对话', ICON_DELETE, 'danger', () => deleteConversation(s.id)));
+  menu.appendChild(mk('清空全部历史', ICON_DELETE, 'danger', () => clearAllConversations()));
+}
+
+function openTopbarMenu() {
+  buildTopbarMenu();
+  const menu = document.getElementById('topbarMenu');
+  if (menu) menu.classList.add('show');
+}
+function closeTopbarMenu() {
+  const menu = document.getElementById('topbarMenu');
+  if (menu) menu.classList.remove('show');
+}
+function toggleTopbarMenu() {
+  const menu = document.getElementById('topbarMenu');
+  if (!menu) return;
+  if (menu.classList.contains('show')) closeTopbarMenu();
+  else openTopbarMenu();
+}
+
+function startTopbarRename() {
+  const wrap = document.querySelector('.topbar-titlewrap');
+  const titleEl = document.getElementById('topbarTitle');
+  const s = currentSession();
+  if (!wrap || !titleEl || !s) return;
+  if (wrap.querySelector('.topbar-title-input')) return;
+  const input = document.createElement('input');
+  input.className = 'topbar-title-input';
+  input.value = s.title || titleEl.textContent;
+  input.maxLength = 80;
+  titleEl.style.display = 'none';
+  wrap.insertBefore(input, titleEl);
+  input.focus();
+  input.select();
+  let done = false;
+  const commit = (save) => {
+    if (done) return;
+    done = true;
+    if (save) renameConversation(s.id, input.value);
+    if (input.parentNode) input.parentNode.removeChild(input);
+    titleEl.style.display = '';
+    renderTopbar();
+  };
+  input.onkeydown = (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); commit(true); }
+    if (e.key === 'Escape') { e.preventDefault(); commit(false); }
+  };
+  input.onblur = () => commit(true);
+}
+
+/* ================================================================ */
+/*                         消息渲染                                   */
+/* ================================================================ */
+
+const SUGGESTIONS = [
+  { icon: '💡', title: '解释一段代码', text: '帮我解释下面这段代码的作用：\n' },
+  { icon: '🛠️', title: '写一个函数', text: '用 JavaScript 写一个防抖（debounce）函数，并给出用法示例。' },
+  { icon: '🗄️', title: '优化 SQL', text: '帮我优化这条 SQL，并解释为什么：\nSELECT * FROM orders WHERE status = 1;' },
+  { icon: '✍️', title: '润色文字', text: '帮我把下面这段话润色得更专业：\n' },
+];
+
+function renderEmptyState(container) {
+  const wrap = document.createElement('div');
+  wrap.className = 'empty-state';
+
+  const logo = document.createElement('div');
+  logo.className = 'empty-logo';
+  logo.textContent = '✦';
+
+  const title = document.createElement('div');
+  title.className = 'empty-title';
+  title.textContent = '开始一段新的对话';
+
+  const sub = document.createElement('div');
+  sub.className = 'empty-sub';
+  sub.textContent = '我会记住本次对话的上下文，支持多轮追问。试试下面的示例，或直接在下方输入你的问题。';
+
+  const grid = document.createElement('div');
+  grid.className = 'empty-suggestions';
+  SUGGESTIONS.forEach(sg => {
+    const card = document.createElement('div');
+    card.className = 'suggestion-card';
+    card.innerHTML = '<div class="sc-title"><span>' + sg.icon + '</span>' + escapeHtml(sg.title) + '</div>' +
+      '<div class="sc-desc">' + escapeHtml(sg.text.split('\n')[0]) + '</div>';
+    card.onclick = () => {
+      const ta = document.getElementById('prompt');
+      if (ta) {
+        ta.value = sg.text;
+        ta.focus();
+        ta.style.height = 'auto';
+        ta.style.height = Math.min(ta.scrollHeight, 160) + 'px';
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      }
+    };
+    grid.appendChild(card);
+  });
+
+  wrap.appendChild(logo);
+  wrap.appendChild(title);
+  wrap.appendChild(sub);
+  wrap.appendChild(grid);
+  container.appendChild(wrap);
+}
+
+function renderUserMessage(container, msg) {
+  const el = document.createElement('div');
+  el.className = 'msg user';
+  const content = document.createElement('div');
+  content.className = 'msg-content';
+  content.textContent = msg.content;
+  el.appendChild(content);
+  const actions = addCopyActionRow(el, () => msg.content);
+  actions.appendChild(makeMsgActionButton('编辑', ICON_EDIT, '编辑并重新发送', () => editUserMessage(msg)));
+  actions.appendChild(makeMsgActionButton('删除', ICON_DELETE, '删除这条消息', () => deleteMessage(msg)));
+  container.appendChild(el);
+  return el;
+}
+
+function renderAiMessage(container, msg, opts = {}) {
+  const el = document.createElement('div');
+  el.className = 'msg ai' + (msg.error ? ' error' : '');
+  const msgContent = document.createElement('div');
+  msgContent.className = 'msg-content';
+  const inner = document.createElement('div');
+  inner.className = 'ai-content';
+  inner.dataset.raw = msg.content || '';
+  if (msg.error) {
+    inner.dataset.md = '0';
+    inner.textContent = msg.content || '';
+  } else {
+    paintAiContent(inner);
+  }
+  msgContent.appendChild(inner);
+  el.appendChild(msgContent);
+  if (msg.error) {
+    addCopyActionRow(el, () => inner.dataset.raw);
+  } else {
+    const actions = addAiActionRow(el, inner);
+    if (msg.model) actions.insertBefore(makeModelLabel(msg.model), actions.firstChild);
+    actions.appendChild(makeMsgActionButton('删除', ICON_DELETE, '删除这条消息', () => deleteMessage(msg)));
+    if (opts.regenerate) actions.appendChild(makeRegenerateButton());
+  }
+  container.appendChild(el);
+  return el;
+}
+
+function renderConversation() {
+  const messages = document.getElementById('messages');
+  if (!messages) return;
+  messages.innerHTML = '';
+  const s = currentSession();
+  if (!s || s.messages.length === 0) {
+    renderEmptyState(messages);
+    return;
+  }
+  const lastIdx = s.messages.length - 1;
+  s.messages.forEach((m, idx) => {
+    if (m.role === 'user') renderUserMessage(messages, m);
+    else renderAiMessage(messages, m, { regenerate: idx === lastIdx && !sending });
+  });
+}
+
+function renderAll() {
+  renderSidebar();
+  renderTopbar();
+  renderConversation();
+  updateModelChip();
+}
+
+/* ================================================================ */
+/*                            发送                                   */
+/* ================================================================ */
+
+const REFRESH_ICON_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>';
+
+function makeMsgActionButton(text, svg, title, onClick) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'msg-action-btn';
+  btn.title = title || text;
+  const icon = document.createElement('span');
+  icon.innerHTML = svg;
+  const label = document.createElement('span');
+  label.textContent = text;
+  btn.appendChild(icon);
+  btn.appendChild(label);
+  btn.addEventListener('click', (e) => { e.stopPropagation(); onClick(); });
+  return btn;
+}
+
+function makeRegenerateButton() {
+  const b = makeMsgActionButton('重新生成', REFRESH_ICON_SVG, '基于上文重新生成这条回答', () => regenerate());
+  b.classList.add('regen');
+  return b;
+}
+function makeRetryButton() {
+  const b = makeMsgActionButton('重试', REFRESH_ICON_SVG, '重新发送上一条消息', () => regenerate());
+  b.classList.add('regen');
+  return b;
+}
+
+// 只让"最新一条"回答带重新生成按钮，避免历史回答上残留误导性的按钮
+function stripRegenerateButtons() {
+  const msgsEl = document.getElementById('messages');
+  if (msgsEl) msgsEl.querySelectorAll('.msg-action-btn.regen').forEach(b => b.remove());
+}
+
+function makeModelLabel(name) {
+  const span = document.createElement('span');
+  span.className = 'msg-model';
+  span.textContent = name;
+  span.title = '回答模型';
+  return span;
+}
+
+// 构造给模型的消息：截断到窗口大小，并保证以 user 开头（部分兼容端点要求）。
+// lastUserOverride 用于把"含文件路径"的版本作为最后一条 user 内容下发。
+function buildApiMessages(session, lastUserOverride) {
+  const usable = session.messages.filter(m => !m.error && m.content);
+  const tail = usable.slice(-MAX_CONTEXT_MESSAGES);
+  while (tail.length && tail[0].role !== 'user') tail.shift();
+  const arr = tail.map(m => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.content }));
+  if (lastUserOverride && arr.length && arr[arr.length - 1].role === 'user') {
+    arr[arr.length - 1].content = lastUserOverride;
+  }
+  return arr;
+}
+
+// 真正发起一轮"助手回答"：构造请求 → 占位骨架 → 调用 → 流式呈现 → 持久化。
+// send() 与 regenerate() 共用此函数。调用前会话末尾应为一条待回答的 user 消息。
+async function runAssistantTurn(session, lastUserOverride) {
+  if (sending) return;
+  const messages = document.getElementById('messages');
+  const sessionId = session.id;
+
+  stripRegenerateButtons();
+
+  const ai = document.createElement('div');
+  ai.className = 'msg ai';
+  if (messages) messages.appendChild(ai);
+
   const thinking = document.createElement('div');
   thinking.className = 'msg-content thinking-indicator';
-  thinking.innerHTML =
-    '<span class="thinking-spinner"></span>' +
-    '<span class="thinking-text">AI 正在思考…</span>';
+  thinking.innerHTML = '<span class="thinking-spinner"></span><span class="thinking-text">AI 正在思考…</span>';
   ai.appendChild(thinking);
-  autoScrollToBottom();
+  userStickyAtBottom = true;
+  autoScrollToBottom(true);
 
   let aiContentDiv = null;
-
   function ensureAiContent() {
     if (!aiContentDiv) {
       if (thinking && thinking.parentNode) thinking.parentNode.removeChild(thinking);
       const msgContent = document.createElement('div');
       msgContent.className = 'msg-content';
       ai.appendChild(msgContent);
-
       const innerContent = document.createElement('div');
       innerContent.className = 'ai-content';
       innerContent.dataset.raw = '';
+      innerContent.dataset.md = '0'; // 流式期间按纯文本显示，结束后整体转 Markdown，避免半截语法抖动
       msgContent.appendChild(innerContent);
       aiContentDiv = innerContent;
     }
     return aiContentDiv;
   }
-
-  function appendToAiContent(text) {
+  function setStreamText(text) {
     const el = ensureAiContent();
-    el.dataset.raw = (el.dataset.raw || '') + text;
-    paintAiContent(el);
+    el.dataset.raw = text;
+    el.textContent = text;
     autoScrollToBottom();
   }
 
-  // 前端模拟打字流式输出（原生 AI 暂为非流式返回，按字符节流喂入）
-  async function streamReplyToContent(text) {
-    if (!text) {
-      appendToAiContent('(无回复)');
-      return;
-    }
-    const chars = Array.from(text);
+  let simulateAbort = false;
+  async function simulateTyping(text) {
+    const full = text || '(无回复)';
+    const chars = Array.from(full);
     const chunkSize = Math.max(1, Math.floor(chars.length / 80));
     let i = 0;
     while (i < chars.length) {
+      if (simulateAbort) { setStreamText(full); break; }
       const end = Math.min(chars.length, i + chunkSize);
-      appendToAiContent(chars.slice(i, end).join(''));
+      setStreamText(chars.slice(0, end).join(''));
       i = end;
-      if (i < chars.length) await new Promise(r => setTimeout(r, 18));
+      if (i < chars.length) await new Promise(r => setTimeout(r, 16));
     }
   }
+
+  const stillCurrent = () => currentId === sessionId;
+  const { invoke, tauri } = getTauriApi();
+  const ChannelCtor = (tauri && tauri.core && typeof tauri.core.Channel === 'function') ? tauri.core.Channel : null;
+
+  const apiMessages = buildApiMessages(session, lastUserOverride);
+  const preferred = (session.model && session.model !== 'auto') ? session.model : null;
+  const system = (session.system && session.system.trim()) ? session.system : null;
+
+  const streamId = genId();
+  currentStreamId = null;
+  activeTurn = {
+    stop: () => {
+      simulateAbort = true;
+      if (currentStreamId && invoke) {
+        try { invoke('stop_ai_stream', { sid: currentStreamId }); } catch (e) {}
+      }
+    }
+  };
+
+  sending = true;
+  setComposerSending(true);
+
+  let reply = '';
+  let profileId = '';
+  let failed = null;
 
   try {
-    const { invoke } = getTauriApi();
-    if (typeof invoke !== 'function') {
-      throw new Error('Tauri invoke 不可用');
+    if (typeof invoke !== 'function') throw new Error('Tauri invoke 不可用');
+
+    if (ChannelCtor) {
+      // 真·流式：通过 Channel 实时接收 token
+      currentStreamId = streamId;
+      let acc = '';
+      const ch = new ChannelCtor();
+      ch.onmessage = (ev) => {
+        if (!ev) return;
+        if (ev.event === 'start') {
+          acc = '';
+          if (stillCurrent()) setStreamText('');
+        } else if (ev.event === 'delta') {
+          acc += (ev.data && ev.data.text) || '';
+          if (stillCurrent()) setStreamText(acc);
+        }
+      };
+      const result = await invoke('ai_chat_stream', { messages: apiMessages, system, profile: preferred, sid: streamId, channel: ch });
+      reply = (result && result.reply) || acc;
+      profileId = (result && result.profile_id) || '';
+    } else {
+      // 回退：非流式 + 前端模拟打字
+      const result = await invoke('ai_chat_messages', { messages: apiMessages, system, profile: preferred });
+      reply = (result && result.reply) || '';
+      profileId = (result && result.profile_id) || '';
+      if (stillCurrent()) await simulateTyping(reply);
     }
-    const promptForAi = selectedFiles.length > 0
-      ? prompt + '\n\n[用户提到的本地文件路径]\n' + selectedFiles.join('\n')
-      : prompt;
-
-    const result = await invoke('ai_chat', { prompt: promptForAi, system: null });
-    const reply = (result && result.reply) || '';
-    const profileId = (result && result.profile_id) || '';
-    if (profileId) log(`AI 回复（profile: ${profileId}）`);
-
-    await streamReplyToContent(reply);
-
-    log('消息处理完成');
-
-    if (aiContentDiv) {
-      addAiActionRow(ai, aiContentDiv);
-    }
-    autoScrollToBottom();
-
-    selectedFiles = [];
-    updateAttachmentBar();
   } catch (error) {
-    if (thinking && thinking.parentNode) thinking.parentNode.removeChild(thinking);
-    const errorMsg = `请求失败: ${error && error.message ? error.message : error}`;
-    const msgContent = document.createElement('div');
-    msgContent.className = 'msg-content';
-    const inner = document.createElement('div');
-    inner.className = 'ai-content';
-    inner.dataset.raw =
-      `${errorMsg}\n\n请检查「设置 → AI 模型」中是否配置了可用的模型。`;
-    inner.textContent = inner.dataset.raw;
-    msgContent.appendChild(inner);
-    ai.innerHTML = '';
-    ai.appendChild(msgContent);
-    ai.className = 'msg ai error';
-    addCopyActionRow(ai, () => inner.dataset.raw);
-    autoScrollToBottom();
-    log(errorMsg, true);
-
-    selectedFiles = [];
-    updateAttachmentBar();
+    failed = error;
   }
+
+  currentStreamId = null;
+  activeTurn = null;
+
+  if (!failed) {
+    if (profileId) log(`AI 回复（profile: ${profileId}）`);
+    const modelName = profileId ? (profileById(profileId) ? profileById(profileId).name : '') : '';
+    session.messages.push({ role: 'assistant', content: reply || '(无回复)', ts: Date.now(), error: false, model: modelName, profileId });
+    session.updatedAt = Date.now();
+    await storeSaveSession(session);
+
+    if (stillCurrent()) {
+      // 用持久化结果重画：得到 Markdown 渲染 + 一致的操作按钮（模型/复制/删除/重新生成）
+      renderConversation();
+      renderSidebar();
+      renderTopbar();
+      autoScrollToBottom(true);
+    }
+    log('消息处理完成');
+  } else {
+    const errorMsg = `请求失败: ${failed && failed.message ? failed.message : failed}`;
+    const fullErr = `${errorMsg}\n\n请检查「设置 → AI 模型」中是否配置了可用的模型。`;
+
+    // 错误消息不进入会话历史（不污染后续上下文），仅在界面展示
+    if (stillCurrent()) {
+      if (thinking && thinking.parentNode) thinking.parentNode.removeChild(thinking);
+      ai.innerHTML = '';
+      ai.className = 'msg ai error';
+      const msgContent = document.createElement('div');
+      msgContent.className = 'msg-content';
+      const inner = document.createElement('div');
+      inner.className = 'ai-content';
+      inner.dataset.raw = fullErr;
+      inner.textContent = fullErr;
+      msgContent.appendChild(inner);
+      ai.appendChild(msgContent);
+      const actions = addCopyActionRow(ai, () => inner.dataset.raw);
+      actions.appendChild(makeRetryButton());
+      autoScrollToBottom();
+    }
+    await storeSaveSession(session);
+    log(errorMsg, true);
+  }
+
+  sending = false;
+  setComposerSending(false);
+  focusComposer();
 }
 
+async function send() {
+  if (sending) return;
+
+  const ta = document.getElementById('prompt');
+  const messages = document.getElementById('messages');
+  const promptRaw = ta ? ta.value : '';
+  const prompt = promptRaw.trim();
+  if (!prompt) return;
+
+  // 确保有当前会话
+  let session = currentSession();
+  if (!session) {
+    newConversation({ focus: false });
+    session = currentSession();
+  }
+  const wasEmpty = session.messages.length === 0;
+
+  // 把含文件路径的版本作为本轮下发内容；历史里只存干净的用户输入
+  const filesNote = selectedFiles.length > 0
+    ? '\n\n[用户提到的本地文件路径]\n' + selectedFiles.join('\n')
+    : '';
+  const userContentForModel = prompt + filesNote;
+
+  session.messages.push({ role: 'user', content: prompt, ts: Date.now(), error: false });
+  if (!session.title) session.title = deriveTitle(prompt);
+  session.updatedAt = Date.now();
+  session._persisted = true;
+
+  if (wasEmpty && messages) messages.innerHTML = '';
+  renderUserMessage(messages, session.messages[session.messages.length - 1]);
+  renderSidebar();
+  renderTopbar();
+
+  if (ta) { ta.value = ''; ta.style.height = 'auto'; }
+
+  log(`发送消息: ${prompt}`);
+  if (selectedFiles.length > 0) log(`携带文件: ${selectedFiles.join(', ')}`);
+  selectedFiles = [];
+  updateAttachmentBar();
+
+  await runAssistantTurn(session, userContentForModel);
+}
+
+// 重新生成 / 重试：丢弃末尾的助手回答，基于上文再问一次。
+async function regenerate() {
+  if (sending) return;
+  const session = currentSession();
+  if (!session) return;
+
+  while (session.messages.length && session.messages[session.messages.length - 1].role === 'assistant') {
+    session.messages.pop();
+  }
+  if (!session.messages.length || session.messages[session.messages.length - 1].role !== 'user') {
+    return;
+  }
+  session.updatedAt = Date.now();
+  await storeSaveSession(session);
+  renderConversation();
+  renderSidebar();
+  renderTopbar();
+  await runAssistantTurn(session, null);
+}
+
+/* ================================================================ */
+/*                         侧栏折叠 + 顶栏交互                         */
+/* ================================================================ */
+
+const SIDEBAR_KEY = 'aigo_chat_sidebar_collapsed';
+
+function applySidebarCollapsed(collapsed) {
+  const sidebar = document.getElementById('convSidebar');
+  const expandBtn = document.getElementById('expandBtn');
+  if (sidebar) sidebar.classList.toggle('collapsed', collapsed);
+  if (expandBtn) expandBtn.style.display = collapsed ? 'inline-flex' : 'none';
+  try { localStorage.setItem(SIDEBAR_KEY, collapsed ? '1' : '0'); } catch (e) {}
+}
+
+function initChrome() {
+  const collapseBtn = document.getElementById('collapseBtn');
+  const expandBtn = document.getElementById('expandBtn');
+  const newBtn = document.getElementById('newChatBtn');
+  const topNewBtn = document.getElementById('topbarNewBtn');
+  const menuBtn = document.getElementById('topbarMenuBtn');
+  const titleEl = document.getElementById('topbarTitle');
+  const search = document.getElementById('convSearch');
+  const sysBadge = document.getElementById('systemBadge');
+
+  if (collapseBtn) collapseBtn.onclick = () => applySidebarCollapsed(true);
+  if (expandBtn) expandBtn.onclick = () => applySidebarCollapsed(false);
+  if (newBtn) newBtn.onclick = () => newConversation();
+  if (topNewBtn) topNewBtn.onclick = () => newConversation();
+  if (menuBtn) menuBtn.onclick = (e) => { e.stopPropagation(); toggleTopbarMenu(); };
+  if (titleEl) titleEl.onclick = () => startTopbarRename();
+  if (sysBadge) sysBadge.onclick = () => editSystemPrompt();
+  if (search) search.addEventListener('input', () => renderSidebar());
+
+  document.addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && (e.key === 'n' || e.key === 'N')) { e.preventDefault(); newConversation(); }
+    else if (mod && (e.key === 'k' || e.key === 'K')) {
+      e.preventDefault();
+      applySidebarCollapsed(false);
+      const sb = document.getElementById('convSearch');
+      if (sb) sb.focus();
+    }
+  });
+
+  document.addEventListener('click', (e) => {
+    const menu = document.getElementById('topbarMenu');
+    const btn = document.getElementById('topbarMenuBtn');
+    if (menu && menu.classList.contains('show') && !menu.contains(e.target) && btn && !btn.contains(e.target)) {
+      closeTopbarMenu();
+    }
+  });
+
+  let collapsed = false;
+  try { collapsed = localStorage.getItem(SIDEBAR_KEY) === '1'; } catch (e) {}
+  applySidebarCollapsed(collapsed);
+}
+
+/* ================================================================ */
+/*                            初始化                                 */
+/* ================================================================ */
 
 window.addEventListener("load", async () => {
-  const tauriStatus = await waitForTauriAPI();
-  
-  console.log("[前端日志] 页面加载完成，准备检查后端状态...");
-  console.log("[前端日志] Tauri 状态:", tauriStatus.available ? "可用" : "不可用");
-  if (typeof window !== 'undefined' && window.__TAURI__) {
-    console.log("[前端日志] window.__TAURI__ 存在:", true);
-    console.log("[前端日志] window.__TAURI__.invoke 存在:", typeof window.__TAURI__.invoke === 'function');
-  } else {
-    console.log("[前端日志] window.__TAURI__ 不存在:", true);
-  }
-  
+  await waitForTauriAPI();
+
   initAutoScroll();
-  // 已移除 Python 后端状态轮询（AI 现为原生实现，始终可用）
-  
   initEmojiPicker();
   initModeSelector();
+  initChrome();
+  setSendEnabled(true);
+
+  conversations = await storeLoadAll();
+  conversations.forEach(c => { c._persisted = c.messages.length > 0; });
+  conversations.sort((a, b) => b.updatedAt - a.updatedAt);
+
+  const firstActive = conversations.find(c => !c.archived && c.pinned) || conversations.find(c => !c.archived);
+  if (firstActive) {
+    currentId = firstActive.id;
+  } else if (conversations.length) {
+    currentId = conversations[0].id;
+  } else {
+    newConversation({ focus: false });
+  }
+  renderAll();
+  userStickyAtBottom = true;
+  autoScrollToBottom(true);
+
+  loadProfiles();
 });
 
 const EMOJI_DATA = {
@@ -980,7 +1970,7 @@ const EMOJI_DATA = {
     },
     {
       name: '符号',
-      icon: '��',
+      icon: '✨',
       emojis: '🔥✨🎉🎊💯✅❌⭐🌟💫🌈🔔🔕💬💭🗯️♠️♣️♥️♦️⚠️⛔☢️☣️🔼🔽➡️⬅️⬆️⬇️↗️↘️↙️↖️♻️⚜️🔱📛🔰✳️❇️❎✴️❓❔❕❗⁉️‼️〽️'
     },
     {
@@ -1016,15 +2006,15 @@ function initEmojiPicker() {
   const emojiBtn = document.getElementById('emojiBtn');
   const emojiGrid = document.getElementById('emojiGrid');
   const textarea = document.getElementById('prompt');
-  
+
   if (!emojiPicker || !emojiBtn || !emojiGrid || !textarea) {
     console.error('Emoji elements not found');
     return;
   }
-  
+
   const categoryTabs = document.createElement('div');
   categoryTabs.className = 'emoji-tabs';
-  
+
   EMOJI_DATA.categories.forEach((category, index) => {
     const tab = document.createElement('button');
     tab.className = 'emoji-tab' + (index === 0 ? ' active' : '');
@@ -1038,7 +2028,7 @@ function initEmojiPicker() {
     categoryTabs.appendChild(tab);
   });
   emojiPicker.insertBefore(categoryTabs, emojiGrid);
-  
+
   function renderEmojis(emojiString) {
     emojiGrid.innerHTML = '';
     [...emojiString].forEach(emoji => {
@@ -1057,15 +2047,15 @@ function initEmojiPicker() {
       emojiGrid.appendChild(item);
     });
   }
-  
+
   renderEmojis(EMOJI_DATA.categories[0].emojis);
-  
+
   emojiBtn.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
     emojiPicker.classList.toggle('show');
   });
-  
+
   document.addEventListener('click', (e) => {
     if (!emojiPicker.contains(e.target) && !emojiBtn.contains(e.target)) {
       emojiPicker.classList.remove('show');

@@ -75,6 +75,34 @@ pub struct ChatRequest {
     pub top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<bool>,
+}
+
+/// 流式回调事件（与 Tauri 解耦，由 commands 层转成前端 Channel 事件）。
+pub enum StreamUpdate {
+    /// 即将尝试某个 profile（前端据此重置当前缓冲，便于失败回退）
+    Start(String),
+    /// 一段新增文本
+    Delta(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamChunk {
+    #[serde(default)]
+    choices: Vec<StreamChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamChoice {
+    #[serde(default)]
+    delta: StreamDelta,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StreamDelta {
+    #[serde(default)]
+    content: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,6 +362,7 @@ fn call_one(profile: &LLMProfile, messages: &[ChatMessage]) -> Result<ChatRespon
         temperature: Some(profile.temperature),
         top_p: Some(profile.top_p),
         max_tokens: profile.max_tokens,
+        stream: None,
     };
 
     let resp = HTTP_CLIENT
@@ -357,6 +386,80 @@ fn call_one(profile: &LLMProfile, messages: &[ChatMessage]) -> Result<ChatRespon
     Ok(chat)
 }
 
+/// 流式调用单个 profile：逐行解析 SSE，累计文本并通过 on_delta 回调实时吐出。
+/// 每读一行都检查 should_stop()，支持前端中断。返回完整（或被中断时的部分）文本。
+fn call_one_stream<F, S>(
+    profile: &LLMProfile,
+    messages: &[ChatMessage],
+    on_delta: &mut F,
+    should_stop: &S,
+) -> Result<String, AIError>
+where
+    F: FnMut(&str),
+    S: Fn() -> bool,
+{
+    use std::io::BufRead;
+
+    let url = format!("{}/chat/completions", profile.base_url.trim_end_matches('/'));
+
+    let req = ChatRequest {
+        model: profile.model.clone(),
+        messages: messages.to_vec(),
+        temperature: Some(profile.temperature),
+        top_p: Some(profile.top_p),
+        max_tokens: profile.max_tokens,
+        stream: Some(true),
+    };
+
+    let resp = HTTP_CLIENT
+        .post(&url)
+        .bearer_auth(&profile.api_key)
+        .json(&req)
+        // 流式读取期间不套用较短的单请求超时，避免长回答被中途截断
+        .timeout(Duration::from_secs(profile.timeout_secs.max(300)))
+        .send()
+        .map_err(|e: reqwest::Error| AIError::HttpError(e.to_string()))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().unwrap_or_default();
+        return Err(AIError::HttpError(format!("{} - {}", status, text)));
+    }
+
+    let reader = std::io::BufReader::new(resp);
+    let mut acc = String::new();
+
+    for line in reader.lines() {
+        if should_stop() {
+            break;
+        }
+        let line = line.map_err(|e| AIError::HttpError(e.to_string()))?;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let data = match line.strip_prefix("data:") {
+            Some(rest) => rest.trim(),
+            None => continue,
+        };
+        if data == "[DONE]" {
+            break;
+        }
+        if let Ok(chunk) = serde_json::from_str::<StreamChunk>(data) {
+            if let Some(choice) = chunk.choices.first() {
+                if let Some(content) = &choice.delta.content {
+                    if !content.is_empty() {
+                        acc.push_str(content.as_str());
+                        on_delta(content.as_str());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(acc)
+}
+
 fn input_chars(messages: &[ChatMessage]) -> u64 {
     messages.iter().map(|m| m.content.chars().count() as u64).sum()
 }
@@ -373,8 +476,33 @@ fn role_of(pid: &str, cfg: &LLMConfig) -> String {
 
 pub fn chat(messages: &[ChatMessage]) -> Result<(String, String), AIError> {
     load_config().ok();
+    run_chain(messages, build_active_chain())
+}
 
-    let chain = build_active_chain();
+/// 用户在聊天页显式选择某个模型时：把该模型放到链首，其余作为自动回退保留。
+/// preferred_id 为 None / "" / "auto" 时等价于普通的主备链调用。
+pub fn chat_preferred(
+    messages: &[ChatMessage],
+    preferred_id: Option<&str>,
+) -> Result<(String, String), AIError> {
+    load_config().ok();
+    let mut chain = build_active_chain();
+    if let Some(pid) = preferred_id {
+        if !pid.is_empty() && pid != "auto" {
+            let cfg = get_config();
+            if let Some(p) = cfg.profiles.iter().find(|p| p.id == pid) {
+                chain.retain(|c| c.id != pid);
+                chain.insert(0, p.clone());
+            }
+        }
+    }
+    run_chain(messages, chain)
+}
+
+fn run_chain(
+    messages: &[ChatMessage],
+    chain: Vec<LLMProfile>,
+) -> Result<(String, String), AIError> {
     if chain.is_empty() {
         return Err(AIError::NoProfileConfigured);
     }
@@ -428,6 +556,103 @@ pub fn chat(messages: &[ChatMessage]) -> Result<(String, String), AIError> {
                     profile_id: pid.clone(),
                     role,
                     method: "invoke".to_string(),
+                    input_chars: in_chars,
+                    output_chars: 0,
+                    duration_ms: duration,
+                    ok: false,
+                    input_tokens: None,
+                    output_tokens: None,
+                    total_tokens: None,
+                    error: Some(err_str.clone()),
+                });
+
+                errors.push((pid, err_str));
+            }
+        }
+    }
+
+    Err(AIError::AllProfilesFailed(errors))
+}
+
+/// 流式版的多轮对话：与 chat_preferred 同样的主备链 + 健康度逻辑，但通过
+/// on_update 回调实时吐字；should_stop 返回 true 时尽快停止（保留已生成内容）。
+pub fn chat_stream<F, S>(
+    messages: &[ChatMessage],
+    preferred_id: Option<&str>,
+    on_update: &mut F,
+    should_stop: &S,
+) -> Result<(String, String), AIError>
+where
+    F: FnMut(StreamUpdate),
+    S: Fn() -> bool,
+{
+    load_config().ok();
+
+    let mut chain = build_active_chain();
+    if let Some(pid) = preferred_id {
+        if !pid.is_empty() && pid != "auto" {
+            let cfg = get_config();
+            if let Some(p) = cfg.profiles.iter().find(|p| p.id == pid) {
+                chain.retain(|c| c.id != pid);
+                chain.insert(0, p.clone());
+            }
+        }
+    }
+    if chain.is_empty() {
+        return Err(AIError::NoProfileConfigured);
+    }
+
+    let cfg = get_config();
+    let in_chars = input_chars(messages);
+    let mut errors: Vec<(String, String)> = Vec::new();
+    let mut health = lock_health();
+
+    for profile in chain {
+        let pid = profile.id.clone();
+        let role = role_of(&pid, &cfg);
+        let started = Instant::now();
+
+        // 通知前端：开始尝试这个 profile（用于失败回退时重置缓冲）
+        on_update(StreamUpdate::Start(pid.clone()));
+
+        let mut emit = |s: &str| on_update(StreamUpdate::Delta(s.to_string()));
+        match call_one_stream(&profile, messages, &mut emit, should_stop) {
+            Ok(content) => {
+                let duration = started.elapsed().as_millis() as u64;
+                health.record_success(&pid);
+                ai_log!("模型 {} 流式调用成功", pid);
+
+                ai_metrics::record(Record {
+                    ts: ai_metrics::iso_now(),
+                    profile_id: pid.clone(),
+                    role,
+                    method: "stream".to_string(),
+                    input_chars: in_chars,
+                    output_chars: content.chars().count() as u64,
+                    duration_ms: duration,
+                    ok: true,
+                    input_tokens: None,
+                    output_tokens: None,
+                    total_tokens: None,
+                    error: None,
+                });
+
+                return Ok((content, pid));
+            }
+            Err(e) => {
+                let err_str = e.to_string();
+                let duration = started.elapsed().as_millis() as u64;
+                ai_log!("模型 {} 流式调用失败: {}", pid, err_str);
+                let triggered = health.record_failure(&pid);
+                if triggered {
+                    ai_log!("模型 {} 因连续失败被临时降级", pid);
+                }
+
+                ai_metrics::record(Record {
+                    ts: ai_metrics::iso_now(),
+                    profile_id: pid.clone(),
+                    role,
+                    method: "stream".to_string(),
                     input_chars: in_chars,
                     output_chars: 0,
                     duration_ms: duration,
