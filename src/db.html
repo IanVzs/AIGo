@@ -963,7 +963,20 @@
       .connection-tree {
         flex: 1;
         overflow-y: auto;
-        padding: 8px 0;
+        padding: 6px 0 10px;
+      }
+      .connection-tree::-webkit-scrollbar {
+        width: 8px;
+      }
+      .connection-tree::-webkit-scrollbar-thumb {
+        background-color: var(--border-color);
+        border-radius: 4px;
+      }
+      .connection-tree::-webkit-scrollbar-thumb:hover {
+        background-color: var(--text-muted);
+      }
+      .connection-tree::-webkit-scrollbar-track {
+        background: transparent;
       }
       
       /* 连接项样式 */
@@ -977,12 +990,12 @@
         display: flex;
         align-items: center;
         gap: 8px;
-        padding: 6px 16px;
+        padding: 6px 10px;
         font-size: 13px;
         font-weight: 500;
         color: var(--text-primary);
         cursor: pointer;
-        transition: background-color 0.2s ease;
+        transition: background-color 0.15s ease;
         user-select: none;
       }
       
@@ -990,17 +1003,67 @@
         background-color: var(--bg-hover);
       }
       
+      /* 展开/折叠箭头：折叠指向右、展开指向下（连接 + 数据库共用） */
+      .connection-header .icon,
+      .database-header .icon {
+        width: 12px;
+        height: 12px;
+        flex-shrink: 0;
+        opacity: 0.5;
+        transform: rotate(-90deg);
+        transition: transform 0.15s ease, opacity 0.15s ease;
+      }
+      
+      .connection-header:hover .icon,
+      .database-header:hover .icon {
+        opacity: 0.9;
+      }
+      
+      .connection-header.expanded .icon,
+      .database-header.expanded .icon {
+        transform: rotate(0deg);
+      }
+      
       .connection-icon {
         width: 16px;
         height: 16px;
+        flex-shrink: 0;
         stroke: var(--text-tertiary);
         fill: none;
         transition: stroke 0.3s ease, opacity 0.3s ease;
         opacity: 0.7;
       }
       
-      .connection-header:hover .connection-icon {
+      .connection-header:hover .connection-icon,
+      .connection-header.expanded .connection-icon {
         opacity: 1;
+      }
+      
+      .connection-header .connection-name {
+        flex: 1;
+        min-width: 0;
+        margin-bottom: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      
+      /* 连接类型角标：按数据库类型着色，便于一眼区分 */
+      .connection-header .connection-type-badge {
+        flex-shrink: 0;
+      }
+      .connection-item[data-db-type="mysql"] .connection-type-badge {
+        color: var(--info-color);
+        background-color: var(--info-bg);
+      }
+      .connection-item[data-db-type="redis"] .connection-type-badge {
+        color: var(--error-color);
+        background-color: var(--error-bg);
+      }
+      .connection-item[data-db-type="postgres"] .connection-type-badge,
+      .connection-item[data-db-type="postgresql"] .connection-type-badge {
+        color: var(--success-color);
+        background-color: var(--success-bg);
       }
       
       /* 后台心跳判定为断连的连接 */
@@ -1019,14 +1082,16 @@
       .connection-item.offline .connection-header::after {
         content: '已断连';
         margin-left: auto;
-        margin-right: 8px;
+        margin-right: 4px;
         font-size: 10px;
         color: #ef4444;
         opacity: 0.85;
       }
       
+      /* 数据库层级：竖直缩进引导线对齐到上级箭头 */
       .database-list {
         margin-left: 16px;
+        border-left: 1px solid var(--border-color);
         max-height: 0;
         overflow: hidden;
         transition: max-height 0.3s ease;
@@ -1048,11 +1113,11 @@
         display: flex;
         align-items: center;
         gap: 6px;
-        padding: 4px 16px 4px 32px;
+        padding: 5px 10px 5px 8px;
         font-size: 12px;
         color: var(--text-secondary);
         cursor: pointer;
-        transition: background-color 0.2s ease, color 0.2s ease;
+        transition: background-color 0.15s ease, color 0.15s ease;
         user-select: none;
       }
       
@@ -1061,26 +1126,22 @@
         color: var(--text-primary);
       }
       
-      .database-header .icon {
-        width: 12px;
-        height: 12px;
-        transition: transform 0.2s ease;
-        opacity: 0.7;
-      }
-      
-      .database-header.expanded .icon {
-        transform: rotate(90deg);
+      .database-icon {
+        flex-shrink: 0;
       }
       
       .database-name {
         flex: 1;
+        min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
       
+      /* 表层级：竖直缩进引导线 */
       .table-list {
         margin-left: 16px;
+        border-left: 1px solid var(--border-color);
         max-height: 0;
         overflow: hidden;
         transition: max-height 0.3s ease;
@@ -1095,11 +1156,11 @@
       .table-item {
         display: flex;
         align-items: center;
-        padding: 3px 16px 3px 48px;
+        padding: 4px 10px 4px 8px;
         margin: 0;
         border-radius: 0;
         cursor: pointer;
-        transition: background-color 0.2s ease, color 0.2s ease;
+        transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
         font-size: 12px;
         color: var(--text-muted);
         border: none;
@@ -1114,14 +1175,22 @@
       }
       
       .table-item.selected {
-        background-color: var(--accent-primary);
-        color: white;
+        background-color: var(--bg-active);
+        color: var(--accent-primary);
+        font-weight: 500;
+        box-shadow: inset 2px 0 0 var(--accent-primary);
+      }
+      
+      .table-item.selected:hover {
+        background-color: var(--bg-active);
+        color: var(--accent-primary);
       }
       
       .table-item .table-icon {
         width: 10px;
         height: 10px;
         margin-right: 8px;
+        flex-shrink: 0;
         opacity: 0.7;
       }
       
@@ -1131,6 +1200,7 @@
       
       .table-name {
         flex: 1;
+        min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -1183,6 +1253,12 @@
         color: var(--accent-primary);
         border-bottom-color: var(--accent-primary);
         background-color: var(--bg-primary);
+      }
+      
+      /* 拖拽排序中的标签 */
+      .tab-item.dragging {
+        opacity: 0.45;
+        background-color: var(--bg-tertiary);
       }
       
       .tab-item span {

@@ -830,6 +830,79 @@ function initTabs() {
       closeTab(tabId);
     }
   });
+
+  // 鼠标中键点击标签页关闭（与浏览器标签一致）
+  tabNav.addEventListener('mousedown', function(e) {
+    // 阻止中键默认的自动滚动模式
+    if (e.button === 1 && e.target.closest('.tab-item')) {
+      e.preventDefault();
+    }
+  });
+  tabNav.addEventListener('auxclick', function(e) {
+    if (e.button !== 1) return;
+    const tabItem = e.target.closest('.tab-item');
+    if (tabItem) {
+      const tabId = tabItem.getAttribute('data-tab-id');
+      closeTab(tabId);
+    }
+  });
+
+  // 拖拽排序：像浏览器标签一样自由调整顺序
+  let draggingTabId = null;
+
+  tabNav.addEventListener('dragstart', function(e) {
+    const tabItem = e.target.closest('.tab-item');
+    if (!tabItem) return;
+    draggingTabId = tabItem.getAttribute('data-tab-id');
+    // 抓起的标签同时被激活，符合浏览器交互习惯
+    activateTab(draggingTabId);
+    tabItem.classList.add('dragging');
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      // 部分引擎要求必须 setData 才能正常触发拖拽
+      try { e.dataTransfer.setData('text/plain', draggingTabId); } catch (_) { /* ignore */ }
+    }
+  });
+
+  tabNav.addEventListener('dragover', function(e) {
+    const dragging = tabNav.querySelector('.tab-item.dragging');
+    if (!dragging) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+    const target = e.target.closest('.tab-item');
+    if (!target || target === dragging) return;
+    // 按光标落在目标标签的左右半区决定插到前面还是后面
+    const rect = target.getBoundingClientRect();
+    const after = e.clientX > rect.left + rect.width / 2;
+    if (after) {
+      target.after(dragging);
+    } else {
+      target.before(dragging);
+    }
+  });
+
+  tabNav.addEventListener('drop', function(e) {
+    if (!draggingTabId) return;
+    e.preventDefault();
+    syncTabsOrderFromDom();
+  });
+
+  tabNav.addEventListener('dragend', function() {
+    const dragging = tabNav.querySelector('.tab-item.dragging');
+    if (dragging) dragging.classList.remove('dragging');
+    // 兜底：未触发 drop 也按当前 DOM 顺序同步一次
+    syncTabsOrderFromDom();
+    draggingTabId = null;
+  });
+}
+
+/** 把 tabs 数组顺序同步成标签栏 DOM 的可见顺序（拖拽排序后调用） */
+function syncTabsOrderFromDom() {
+  const tabNav = document.getElementById('tabNav');
+  if (!tabNav) return;
+  const order = Array.from(tabNav.querySelectorAll('.tab-item'))
+    .map(el => el.getAttribute('data-tab-id'));
+  tabs.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
 }
 
 function initConnectionModal() {
@@ -1278,6 +1351,7 @@ function createRedisConsoleTab(connectionId, dbName) {
   const tabItem = document.createElement('div');
   tabItem.className = 'tab-item';
   tabItem.setAttribute('data-tab-id', tabId);
+  tabItem.draggable = true;
   tabItem.innerHTML = `
     <span>${tabTitle}</span>
     <button class="btn-icon close-tab">
@@ -1665,6 +1739,7 @@ function createStructureTab(connectionId, dbName, tableName) {
   const tabItem = document.createElement('div');
   tabItem.className = 'tab-item';
   tabItem.setAttribute('data-tab-id', tabId);
+  tabItem.draggable = true;
   tabItem.innerHTML = `
     <span>${tabTitle}</span>
     <button class="btn-icon close-tab">
@@ -1733,6 +1808,7 @@ function createDataTab(connectionId, dbName, tableName) {
   const tabItem = document.createElement('div');
   tabItem.className = 'tab-item';
   tabItem.setAttribute('data-tab-id', tabId);
+  tabItem.draggable = true;
   tabItem.innerHTML = `
     <span>${tabTitle}</span>
     <button class="btn-icon close-tab">
