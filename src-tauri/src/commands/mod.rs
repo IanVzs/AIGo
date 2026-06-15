@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod agent;
 pub mod chat_store;
 pub mod config;
 pub mod connection;
@@ -9,6 +10,7 @@ pub mod probe;
 pub mod sql_store;
 
 pub use ai::*;
+pub use agent::*;
 pub use chat_store::*;
 pub use config::*;
 pub use connection::*;

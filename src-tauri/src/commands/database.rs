@@ -22,17 +22,24 @@ macro_rules! log {
 // 超出时后端早停，前端显示「已截断」提示。
 const QUERY_ROW_CAP: usize = 5000;
 
-/// 向前端 emit 自动重连结果事件（成功或失败）
+/// 用户命令已成功拿到健康连接时，同步前端离线标记。
 ///
-/// 成功时同时把该连接从 scheduler 的 dead 集合移除，
-/// 让后台 probe 在下一轮 tick 恢复对它的监控。
-fn emit_reconnect_event(app: &AppHandle, connection_id: &str, success: bool, message: &str) {
-    if success {
-        probe_scheduler::clear_dead_marker(connection_id);
+/// 后台 probe 判 dead 后会跳过该连接；如果用户稍后执行 SQL 时直接新建连接成功，
+/// `did_reconnect` 可能为 false，但这仍然说明连接已恢复，需要清掉 dead 标记并通知前端。
+fn emit_reconnect_event_if_needed(
+    app: &AppHandle,
+    connection_id: &str,
+    did_reconnect: bool,
+    message: &str,
+) {
+    let was_marked_dead = probe_scheduler::clear_dead_marker(connection_id);
+    if !did_reconnect && !was_marked_dead {
+        return;
     }
+
     let event = AutoReconnectEvent {
         connection_id: connection_id.to_string(),
-        success,
+        success: true,
         message: message.to_string(),
     };
     if let Err(err) = app.emit("db-auto-reconnect", &event) {
@@ -40,20 +47,18 @@ fn emit_reconnect_event(app: &AppHandle, connection_id: &str, success: bool, mes
     }
 }
 
-/// 拿 MySQL 连接；如果途中触发了自动重连，emit `db-auto-reconnect` 事件让前端弹窗。
+/// 拿 MySQL 连接；如果连接刚恢复，emit `db-auto-reconnect` 事件让前端同步状态。
 fn acquire_mysql_for_command(
     app: &AppHandle,
     connection_id: &str,
 ) -> Result<mysql::PooledConn, String> {
     let acquired = ConnectionManager::acquire_mysql_conn(connection_id)?;
-    if acquired.did_reconnect {
-        emit_reconnect_event(
-            app,
-            connection_id,
-            true,
-            "查询前检测到连接断开，已自动重连成功",
-        );
-    }
+    emit_reconnect_event_if_needed(
+        app,
+        connection_id,
+        acquired.did_reconnect,
+        "查询前检测到连接已恢复",
+    );
     let mut conn = acquired.conn;
     if let Err(err) = conn.query_drop("SET SESSION net_read_timeout = 10") {
         log!("设置 net_read_timeout 失败，继续使用默认值: {}", err);
@@ -64,39 +69,35 @@ fn acquire_mysql_for_command(
     Ok(conn)
 }
 
-/// 拿 Redis 连接；如果途中触发了自动重连，emit `db-auto-reconnect` 事件。
+/// 拿 Redis 连接；如果连接刚恢复，emit `db-auto-reconnect` 事件。
 fn acquire_redis_for_command(
     app: &AppHandle,
     connection_id: &str,
 ) -> Result<redis::Connection, String> {
     let acquired = ConnectionManager::acquire_redis_conn(connection_id)?;
-    if acquired.did_reconnect {
-        emit_reconnect_event(
-            app,
-            connection_id,
-            true,
-            "执行命令前检测到 Redis 连接断开，已自动重连成功",
-        );
-    }
+    emit_reconnect_event_if_needed(
+        app,
+        connection_id,
+        acquired.did_reconnect,
+        "执行命令前检测到 Redis 连接已恢复",
+    );
     Ok(acquired.conn)
 }
 
 /// 拿 PostgreSQL 连接（按 connection_id + db_name lazy 建立池）；
-/// 如果途中触发了自动重连，emit `db-auto-reconnect` 事件。
+/// 如果连接刚恢复，emit `db-auto-reconnect` 事件。
 fn acquire_pg_for_command(
     app: &AppHandle,
     connection_id: &str,
     db_name: &str,
 ) -> Result<PgConn, String> {
     let acquired = ConnectionManager::acquire_pg_conn(connection_id, db_name)?;
-    if acquired.did_reconnect {
-        emit_reconnect_event(
-            app,
-            connection_id,
-            true,
-            "查询前检测到 PG 连接断开，已自动重连成功",
-        );
-    }
+    emit_reconnect_event_if_needed(
+        app,
+        connection_id,
+        acquired.did_reconnect,
+        "查询前检测到 PG 连接已恢复",
+    );
     Ok(acquired.conn)
 }
 

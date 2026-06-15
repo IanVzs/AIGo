@@ -801,6 +801,7 @@ function normalizeMessage(m) {
   };
   if (m.model) msg.model = m.model;
   if (m.profileId || m.profile_id) msg.profileId = m.profileId || m.profile_id;
+  if (Array.isArray(m.toolCalls)) msg.toolCalls = m.toolCalls;
   return msg;
 }
 
@@ -840,6 +841,7 @@ function sessionPayload(s) {
       };
       if (m.model) out.model = m.model;
       if (m.profileId) out.profileId = m.profileId;
+      if (Array.isArray(m.toolCalls) && m.toolCalls.length) out.toolCalls = m.toolCalls;
       return out;
     }),
   };
@@ -1535,6 +1537,15 @@ function renderAiMessage(container, msg, opts = {}) {
   if (!msg.error && msg.reasoning && opts.thinking) {
     el.appendChild(buildThinkingBlock(msg.reasoning, { open: false }));
   }
+  if (!msg.error && Array.isArray(msg.toolCalls) && msg.toolCalls.length) {
+    msg.toolCalls.forEach(call => {
+      el.appendChild(buildAgentToolBlock(call.request || {}, call.decision || {}, {
+        result: call.result,
+        status: call.status || (call.result && call.result.ok ? 'done' : 'error'),
+        history: true
+      }).block);
+    });
+  }
   const msgContent = document.createElement('div');
   msgContent.className = 'msg-content';
   const inner = document.createElement('div');
@@ -1653,6 +1664,187 @@ function buildThinkingBlock(text, opts = {}) {
   return block;
 }
 
+const AGENT_MAX_TOOL_ROUNDS = 6;
+const agentSessionTrust = new Map(); // sessionId -> Set<trustKey>
+
+function agentToolLabel(tool) {
+  const map = {
+    list_dir: '列目录',
+    read_file: '读文件',
+    write_file: '写文件',
+    run_command: '执行命令',
+    mcp_call: 'MCP 工具'
+  };
+  return map[tool] || tool || '工具';
+}
+
+function agentToolSummary(request, decision) {
+  if (decision && decision.summary) return decision.summary;
+  const args = (request && request.args) || {};
+  if (request.tool === 'run_command') return '执行命令 ' + (args.command || '');
+  if (request.tool === 'write_file') return '写入文件 ' + (args.path || '');
+  if (request.tool === 'read_file') return '读取文件 ' + (args.path || '');
+  if (request.tool === 'list_dir') return '列出目录 ' + (args.path || '');
+  if (request.tool === 'mcp_call') return '调用 MCP 工具 ' + (args.server_id || '') + ' / ' + (args.tool_name || '');
+  return agentToolLabel(request.tool);
+}
+
+function agentTrustSet(sessionId) {
+  const key = sessionId || 'global';
+  if (!agentSessionTrust.has(key)) agentSessionTrust.set(key, new Set());
+  return agentSessionTrust.get(key);
+}
+
+function formatAgentJson(value) {
+  try {
+    return JSON.stringify(value || {}, null, 2);
+  } catch (_) {
+    return String(value || '');
+  }
+}
+
+function compactAgentOutput(text, maxLen = 1800) {
+  const s = String(text || '');
+  if (s.length <= maxLen) return s;
+  return s.slice(0, maxLen) + '\n...[truncated in chat]';
+}
+
+function buildAgentToolBlock(request, decision, opts = {}) {
+  const block = document.createElement('div');
+  block.className = 'agent-tool-block ' + (opts.status || 'pending');
+
+  const head = document.createElement('div');
+  head.className = 'agent-tool-head';
+  const title = document.createElement('div');
+  title.className = 'agent-tool-title';
+  title.textContent = agentToolLabel(request.tool);
+  const risk = document.createElement('span');
+  risk.className = 'agent-tool-risk risk-' + ((decision && decision.risk_level) || 'low');
+  risk.textContent = (decision && decision.risk_level === 'high') ? '高风险' : '低风险';
+  head.appendChild(title);
+  head.appendChild(risk);
+
+  const body = document.createElement('div');
+  body.className = 'agent-tool-body';
+  const summary = document.createElement('div');
+  summary.className = 'agent-tool-summary';
+  summary.textContent = agentToolSummary(request, decision);
+  const reason = document.createElement('div');
+  reason.className = 'agent-tool-reason';
+  reason.textContent = request.reason || (decision && decision.reason) || '';
+  const args = document.createElement('pre');
+  args.className = 'agent-tool-args';
+  args.textContent = formatAgentJson(request.args);
+  const output = document.createElement('pre');
+  output.className = 'agent-tool-output';
+  output.style.display = opts.result ? 'block' : 'none';
+  if (opts.result) output.textContent = compactAgentOutput(opts.result.output || opts.result.error || '');
+
+  const actions = document.createElement('div');
+  actions.className = 'agent-tool-actions';
+  body.appendChild(summary);
+  if (reason.textContent) body.appendChild(reason);
+  body.appendChild(args);
+  body.appendChild(output);
+  body.appendChild(actions);
+  block.appendChild(head);
+  block.appendChild(body);
+
+  function setStatus(status, label) {
+    block.className = 'agent-tool-block ' + status;
+    if (label) summary.textContent = label;
+  }
+
+  function setResult(result) {
+    output.style.display = 'block';
+    output.textContent = compactAgentOutput((result && (result.output || result.error)) || '');
+    setStatus(result && result.ok ? 'done' : 'error', result && result.ok ? '工具执行完成' : '工具执行失败');
+  }
+
+  function waitForApproval() {
+    actions.innerHTML = '';
+    return new Promise(resolve => {
+      [
+        ['allow', '执行一次'],
+        ['session', '本次信任'],
+        ['permanent', '永久信任'],
+        ['deny', '拒绝']
+      ].forEach(pair => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'agent-tool-btn ' + pair[0];
+        btn.textContent = pair[1];
+        btn.onclick = () => {
+          actions.innerHTML = '';
+          resolve(pair[0]);
+        };
+        actions.appendChild(btn);
+      });
+    });
+  }
+
+  return { block, setStatus, setResult, waitForApproval };
+}
+
+function formatToolResultForModel(request, result) {
+  return '[AI Go 工具执行结果]\n'
+    + 'tool: ' + (request.tool || '') + '\n'
+    + 'args: ' + formatAgentJson(request.args) + '\n'
+    + 'ok: ' + (!!(result && result.ok)) + '\n'
+    + 'truncated: ' + (!!(result && result.truncated)) + '\n'
+    + 'output:\n' + compactAgentOutput(result && (result.output || result.error), 6000);
+}
+
+async function executeAgentToolWithPolicy(invoke, request, decision, sessionId, aiEl, toolCalls) {
+  const trustKey = (decision && decision.trust_key) || '';
+  const sessionTrusted = trustKey && agentTrustSet(sessionId).has(trustKey);
+  let action = null;
+
+  const view = buildAgentToolBlock(request, decision, { status: 'pending' });
+  const contentMsg = aiEl.querySelector('.msg-content');
+  aiEl.insertBefore(view.block, contentMsg || null);
+  autoScrollToBottom();
+
+  if (decision && decision.blocked) {
+    const result = { ok: false, output: '', error: decision.reason || '工具调用被拦截', truncated: false, meta: {} };
+    view.setResult(result);
+    toolCalls.push({ request, decision, result, status: 'blocked' });
+    return result;
+  }
+
+  if ((decision && decision.allowed) || sessionTrusted) {
+    action = sessionTrusted ? 'session' : 'auto';
+    view.setStatus('running', '已按信任策略自动执行…');
+  } else {
+    view.setStatus('pending', '等待确认：' + agentToolSummary(request, decision));
+    action = await view.waitForApproval();
+    if (action === 'deny') {
+      const result = { ok: false, output: '', error: '用户拒绝执行该工具调用', truncated: false, meta: {} };
+      view.setResult(result);
+      toolCalls.push({ request, decision, result, status: 'denied' });
+      return result;
+    }
+    if (action === 'session' && trustKey) agentTrustSet(sessionId).add(trustKey);
+    view.setStatus('running', '工具执行中…');
+  }
+
+  try {
+    const approval = {
+      approved: action !== 'auto',
+      remember: action === 'permanent'
+    };
+    const result = await invoke('agent_execute_tool', { request, approval });
+    view.setResult(result);
+    toolCalls.push({ request, decision, result, status: result && result.ok ? 'done' : 'error' });
+    return result;
+  } catch (e) {
+    const result = { ok: false, output: '', error: String(e && e.message ? e.message : e), truncated: false, meta: {} };
+    view.setResult(result);
+    toolCalls.push({ request, decision, result, status: 'error' });
+    return result;
+  }
+}
+
 function updateThinkToggle() {
   const btn = document.getElementById('thinkToggle');
   if (!btn) return;
@@ -1769,16 +1961,18 @@ async function runAssistantTurn(session, lastUserOverride) {
   const ChannelCtor = (tauri && tauri.core && typeof tauri.core.Channel === 'function') ? tauri.core.Channel : null;
 
   const apiMessages = buildApiMessages(session, lastUserOverride);
+  const workingMessages = apiMessages.slice();
   const preferred = (session.model && session.model !== 'auto') ? session.model : null;
   const system = (session.system && session.system.trim()) ? session.system : null;
 
-  const streamId = genId();
   currentStreamId = null;
   activeTurn = {
     stop: () => {
       simulateAbort = true;
       if (currentStreamId && invoke) {
-        try { invoke('stop_ai_stream', { sid: currentStreamId }); } catch (e) {}
+        try { invoke('agent_stop_stream', { sid: currentStreamId }); } catch (e) {
+          try { invoke('stop_ai_stream', { sid: currentStreamId }); } catch (_) {}
+        }
       }
     }
   };
@@ -1789,35 +1983,88 @@ async function runAssistantTurn(session, lastUserOverride) {
   let reply = '';
   let profileId = '';
   let failed = null;
+  const toolCalls = [];
 
   try {
     if (typeof invoke !== 'function') throw new Error('Tauri invoke 不可用');
 
     if (ChannelCtor) {
-      // 真·流式：通过 Channel 实时接收 token
-      currentStreamId = streamId;
-      let acc = '';
-      const ch = new ChannelCtor();
-      ch.onmessage = (ev) => {
-        if (!ev) return;
-        if (ev.event === 'start') {
-          acc = '';
-          reasoningAcc = '';
-          if (stillCurrent()) {
-            setStreamText('');
-            if (liveThinkBody) liveThinkBody.textContent = '';
+      for (let round = 0; round < AGENT_MAX_TOOL_ROUNDS; round += 1) {
+        const streamId = genId();
+        currentStreamId = streamId;
+        let acc = '';
+        let pendingTool = null;
+        let pendingDecision = null;
+        const ch = new ChannelCtor();
+        ch.onmessage = (ev) => {
+          if (!ev) return;
+          if (ev.event === 'start') {
+            acc = '';
+            if (round === 0) reasoningAcc = '';
+            if (stillCurrent()) {
+              setStreamText(round === 0 ? '' : 'AI 正在根据工具结果继续处理…');
+              if (liveThinkBody && round === 0) liveThinkBody.textContent = '';
+            }
+          } else if (ev.event === 'delta') {
+            acc += (ev.data && ev.data.text) || '';
+            if (stillCurrent()) setStreamText(acc);
+          } else if (ev.event === 'reasoning') {
+            reasoningAcc += (ev.data && ev.data.text) || '';
+            if (stillCurrent() && session.thinking) setLiveThinking(reasoningAcc);
+          } else if (ev.event === 'tool_request' || ev.event === 'toolrequest') {
+            pendingTool = ev.data && ev.data.request;
+            pendingDecision = ev.data && ev.data.decision;
+            if (stillCurrent()) {
+              setStreamText('AI 请求执行工具：' + agentToolSummary(pendingTool || {}, pendingDecision || {}));
+            }
           }
-        } else if (ev.event === 'delta') {
-          acc += (ev.data && ev.data.text) || '';
-          if (stillCurrent()) setStreamText(acc);
-        } else if (ev.event === 'reasoning') {
-          reasoningAcc += (ev.data && ev.data.text) || '';
-          if (stillCurrent() && session.thinking) setLiveThinking(reasoningAcc);
+        };
+
+        const result = await invoke('agent_run_turn', {
+          messages: workingMessages,
+          system,
+          profile: preferred,
+          sid: streamId,
+          channel: ch
+        });
+        reply = (result && result.reply) || acc;
+        profileId = (result && (result.profile_id || result.profileId)) || profileId || '';
+        pendingTool = pendingTool || (result && (result.tool_request || result.toolRequest));
+
+        if (!pendingTool) {
+          break;
         }
-      };
-      const result = await invoke('ai_chat_stream', { messages: apiMessages, system, profile: preferred, sid: streamId, channel: ch });
-      reply = (result && result.reply) || acc;
-      profileId = (result && result.profile_id) || '';
+
+        if (!pendingDecision) {
+          try {
+            pendingDecision = await invoke('agent_assess_tool_request', { request: pendingTool, sessionId });
+          } catch (e) {
+            pendingDecision = {
+              allowed: false,
+              needs_approval: false,
+              blocked: true,
+              risk_level: 'high',
+              reason: String(e && e.message ? e.message : e),
+              summary: agentToolSummary(pendingTool, null),
+              trust_key: ''
+            };
+          }
+        }
+
+        const toolResult = await executeAgentToolWithPolicy(
+          invoke,
+          pendingTool,
+          pendingDecision,
+          sessionId,
+          ai,
+          toolCalls
+        );
+        workingMessages.push({ role: 'assistant', content: reply });
+        workingMessages.push({ role: 'user', content: formatToolResultForModel(pendingTool, toolResult) });
+        if (round === AGENT_MAX_TOOL_ROUNDS - 1) {
+          reply = '已达到本轮工具调用上限，请根据上面的工具结果继续给我指令或缩小任务范围。';
+        }
+      }
     } else {
       // 回退：非流式 + 前端模拟打字
       const result = await invoke('ai_chat_messages', { messages: apiMessages, system, profile: preferred });
@@ -1837,6 +2084,7 @@ async function runAssistantTurn(session, lastUserOverride) {
     const modelName = profileId ? (profileById(profileId) ? profileById(profileId).name : '') : '';
     const assistantMsg = { role: 'assistant', content: reply || '(无回复)', ts: Date.now(), error: false, model: modelName, profileId };
     if (reasoningAcc) assistantMsg.reasoning = reasoningAcc; // 仅内存保留（不落盘），供本次会话内展示
+    if (toolCalls.length) assistantMsg.toolCalls = toolCalls;
     session.messages.push(assistantMsg);
     session.updatedAt = Date.now();
     await storeSaveSession(session);

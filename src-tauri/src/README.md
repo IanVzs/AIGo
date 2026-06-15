@@ -1,118 +1,55 @@
 # Tauri Rust 后端代码结构说明
 
-## 目录结构
+更完整的当前软件架构、Chat Agent、Skill、MCP 运行模式见
+[`../../aidoc/architecture.md`](../../aidoc/architecture.md)。
 
-```
+## 当前目录结构
+
+```text
 src-tauri/src/
-├── lib.rs                 # 主入口文件，负责应用初始化和Tauri配置
-├── database/              # 数据库相关模块
-│   ├── mod.rs         # 模块导出
-│   ├── models.rs       # 数据模型定义
-│   └── manager.rs      # 连接管理器
-├── commands/              # Tauri命令模块
-│   ├── mod.rs         # 模块导出
-│   ├── connection.rs   # 连接相关命令
-│   └── database.rs     # 数据库操作命令
-├── backend/              # Python后端管理模块
-│   ├── mod.rs         # 模块导出
-│   └── manager.rs      # 后端进程管理器
-└── utils/                # 工具函数模块
-    ├── mod.rs         # 模块导出
-    └── misc.rs        # 杂项工具函数
+├── lib.rs                  # Tauri 入口，初始化配置/AI，注册 commands
+├── ai.rs                   # OpenAI-compatible LLM 调用、主备链、健康度、流式解析
+├── ai_metrics.rs           # AI 调用指标聚合与 JSONL 落盘
+├── probe_scheduler.rs      # 数据库后台探活调度器
+├── commands/               # Tauri commands，前端 invoke 的主要边界
+│   ├── ai.rs               # Chat / 模型管理 / 流式 AI 命令
+│   ├── agent.rs            # 本地 Agent、权限、Skill、MCP、工具执行
+│   ├── chat_store.rs       # Chat 会话持久化
+│   ├── config.rs           # 数据目录与配置文件
+│   ├── connection.rs       # 数据库连接管理
+│   ├── database.rs         # 数据库查询、SQL 执行、AI 生成 SQL
+│   ├── history.rs          # 历史/字段配置
+│   ├── http_send.rs        # API 测试工具 HTTP 发送
+│   ├── probe.rs            # 数据库即时探活命令
+│   └── sql_store.rs        # SQL/Redis 片段存储
+├── database/               # 数据库连接池、模型、探活实现
+│   ├── manager.rs
+│   ├── models.rs
+│   ├── probe.rs
+│   └── redis_namespaces.rs
+└── utils/                  # 前端日志、窗口操作等杂项工具
 ```
 
-## 模块说明
+## 模块边界
 
-### 1. database 模块
-负责数据库相关的数据模型和连接管理。
+- 前端不能直接执行系统动作，只能通过 Tauri commands。
+- `commands/agent.rs` 是本地动作统一入口：读写文件、命令执行、MCP 调用都在这里做权限评估。
+- 数据库访问集中在 `commands/database.rs` 与 `database/*`，连接池由 `ConnectionManager` 管理。
+- AI HTTP 调用集中在 `ai.rs`，命令层只负责把前端参数转成 `ChatMessage` 和流式事件。
 
-- **models.rs**: 定义所有数据结构
-  - `DatabaseConnection`: 数据库连接信息
-  - `DatabaseInfo`: 数据库信息
-  - `TableField`: 表结构字段
-  - `TableDataResponse`: 表数据响应
+## 添加新的 Tauri command
 
-- **manager.rs**: 连接管理器
-  - `get_connections_map()`: 获取连接映射
-  - `save_connection()`: 保存连接
-  - `get_all_connections()`: 获取所有连接
-  - `delete_connection()`: 删除连接
-  - `get_connection()`: 获取指定连接
+1. 在 `commands/` 下创建新文件或添加到现有文件。
+2. 使用 `#[tauri::command]` 标记函数。
+3. 在 `commands/mod.rs` 中导出模块。
+4. 在 `lib.rs` 的 `invoke_handler` 中注册。
+5. 涉及阻塞 I/O 时使用 `tokio::task::spawn_blocking`。
 
-### 2. commands 模块
-包含所有Tauri命令，前端通过`invoke`调用这些命令。
+## 添加新的 Agent 工具
 
-- **connection.rs**: 连接管理命令
-  - `save_connection`: 保存新连接
-  - `get_connections`: 获取所有连接
-  - `delete_connection`: 删除连接
-
-- **database.rs**: 数据库操作命令
-  - `get_databases`: 获取数据库列表
-  - `get_table_structure`: 获取表结构
-  - `get_table_data`: 获取表数据
-
-### 3. backend 模块
-负责Python后端进程的管理。
-
-- **manager.rs**: 后端管理器
-  - `is_backend_available()`: 检查后端是否可用
-  - `start_backend()`: 启动Python后端
-  - `stop_backend()`: 停止Python后端
-  - `restart_backend()`: 重启Python后端
-  - `check_backend_status()`: 检查后端状态
-  - `cleanup()`: 清理资源
-  - `check_backend_status()`: Tauri命令
-  - `restart_backend()`: Tauri命令
-
-### 4. utils 模块
-工具函数模块。
-
-- **misc.rs**: 杂项工具函数
-  - `greet`: 问候命令
-  - `log_frontend_message`: 前端日志记录
-
-### 5. lib.rs
-主入口文件，负责：
-- 模块导入和导出
-- Tauri应用初始化
-- 命令处理器注册
-- 应用生命周期管理
-- 窗口事件处理
-
-## 添加新功能
-
-### 添加新的数据模型
-1. 在 `database/models.rs` 中定义结构体
-2. 在 `database/mod.rs` 中导出
-
-### 添加新的Tauri命令
-1. 在 `commands/` 下创建新文件或添加到现有文件
-2. 使用 `#[tauri::command]` 宏标记函数
-3. 在 `commands/mod.rs` 中导出
-4. 在 `lib.rs` 的 `invoke_handler` 中注册
-
-### 添加新的工具函数
-1. 在 `utils/` 下创建新文件
-2. 在 `utils/mod.rs` 中导出
-
-### 添加新的管理器
-1. 创建新的模块目录
-2. 实现管理器逻辑
-3. 在模块的 `mod.rs` 中导出
-4. 在 `lib.rs` 中导入使用
-
-## 代码规范
-
-1. **模块化**: 每个功能模块独立，职责单一
-2. **可扩展**: 易于添加新功能，不影响现有代码
-3. **可维护**: 代码结构清晰，易于理解和修改
-4. **类型安全**: 使用Rust的类型系统确保代码安全
-5. **错误处理**: 使用 `Result` 类型处理可能的错误
-
-## 注意事项
-
-1. 所有Tauri命令必须使用 `#[tauri::command]` 宏标记
-2. 命令函数必须在 `lib.rs` 的 `invoke_handler` 中注册
-3. 使用 `pub mod` 导出模块，使用 `pub use` 导出公共接口
-4. 避免循环依赖，保持模块间的单向依赖关系
+1. 在 `commands/agent.rs` 定义工具参数和执行函数。
+2. 在 `assess_request` 中加入权限评估。
+3. 在 `execute_tool_checked` 中分发执行。
+4. 在 `agent_tool_prompt` 中补工具 JSON 协议。
+5. 在 `src/js/chat.js` 中补工具卡片展示文案。
+6. 补单元测试并运行 `cargo test commands::agent::tests`。

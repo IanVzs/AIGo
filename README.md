@@ -53,6 +53,8 @@ aigo 不是又一个 Electron 套壳的工具站。
 - **用量统计**：每个 profile 看 calls / 成功率 / tokens / 平均耗时 / 最近调用
 - **连通性测试**：每张卡片一键发 ping 测延迟
 - **API Key 自动脱敏**
+- **本地 Agent 模式**：AI 可请求读文件、写文件、列目录、执行命令和调用 MCP 工具，全部走 Rust 后端审批
+- **Skill / MCP 管理**：设置页可扫描本地 `SKILL.md`，配置 stdio MCP server，并统一管理信任规则
 
 </td>
 <td width="50%" valign="top">
@@ -98,7 +100,7 @@ aigo 不是又一个 Electron 套壳的工具站。
 - **浅色 / 深色主题**，可跟随系统
 - **自绘 24 px 极简标题栏**，跨平台统一观感
 - **UI 字体 / 等宽字体可分别配置**，自动探测系统已装字体
-- **配置存储目录可迁移**——切换目录时所有数据（SQL 历史、字段配置、数据库连接、AI 模型与指标日志）一键搬家
+- **配置存储目录可迁移**——切换目录时所有数据（SQL 历史、字段配置、数据库连接、AI 模型、Chat/Agent 配置与指标日志）一键搬家
 - **DevTools 默认关闭**，需要时在设置里开启
 - **跨平台**：Linux / macOS / Windows 三端通用代码路径
 
@@ -248,6 +250,21 @@ aigo 的 AI 能力（聊天、SQL 生成）都需要先配模型：
 3. 按 **Enter**，AI 会结合当前表名 + 字段 + 类型 + 约束生成 SQL，自动填入编辑器
 4. 检查无误后点「执行」
 
+### 使用 Chat 本地 Agent
+
+1. 配好 AI 模型后打开「聊天」
+2. 直接提出需要本地上下文或动作的任务，例如「读一下这个文件并总结」「跑一下 cargo check」
+3. AI 若需要本地动作，会发起工具请求；界面会显示审批卡片
+4. 你可以选择「执行一次」「本次信任」「永久信任」或「拒绝」
+5. 工具结果会回喂给模型，模型继续回答
+
+### 配置 Skill / MCP
+
+1. 打开「设置」→「智能体权限」
+2. 在 **Skills** 中添加包含 `SKILL.md` 的目录，点击刷新后 Chat 会按问题自动匹配注入
+3. 在 **MCP Servers** 中添加 stdio MCP server（如 `npx ...` / `node ...` / `python ...`）
+4. 点击 server 的 `tools` 可刷新工具列表；实际调用仍会走审批卡片
+
 ---
 
 ## 架构概览
@@ -261,23 +278,30 @@ aigo 的 AI 能力（聊天、SQL 生成）都需要先配模型：
                           ▼
 ┌────────────────────────────────────────────────────────┐
 │  Tauri Commands  (src-tauri/src/commands/)             │
-│  ai · connection · database · history · http · probe   │
+│  ai · agent · connection · database · history · probe   │
 └────────────────────────────────────────────────────────┘
-            │                              │
-            ▼                              ▼
+            │                  │                     │
+            ▼                  ▼                     ▼
 ┌────────────────────────┐   ┌──────────────────────────┐
 │  AI Layer              │   │  Database Layer          │
 │  ai.rs   主备链 + 健康  │   │  database/  连接池        │
 │  ai_metrics.rs 指标采集 │   │  probe_scheduler  探活   │
 └────────────────────────┘   └──────────────────────────┘
+            │
+            ▼
+┌────────────────────────────────────────────────────────┐
+│  Agent Layer                                           │
+│  本地工具 · 审批/信任 · Skill 注入 · stdio MCP 调用      │
+└────────────────────────────────────────────────────────┘
 ```
 
 - **前端**：纯静态 HTML/CSS/JS，没有 Vite/Webpack 之类的构建链——改完即生效
 - **Rust 后端**：所有 Tauri commands 在 `src-tauri/src/commands/` 下分模块
 - **AI 调用层**：`ai.rs` 负责主备切换 + 健康度跟踪；`ai_metrics.rs` 内存聚合 + JSONL 异步落盘
+- **Agent 层**：`commands/agent.rs` 负责工具请求、权限评估、Skill 扫描、MCP stdio 调用和工具结果回喂
 - **数据库层**：MySQL/PostgreSQL/Redis 各自的连接池 + 自动重连，探活调度器在后台周期 ping
 
-更详细的 Rust 模块说明见 [`src-tauri/src/README.md`](src-tauri/src/README.md)。
+更详细的当前架构与 Agent / Skill / MCP 运行模式见 [`aidoc/architecture.md`](aidoc/architecture.md)。
 
 ---
 
@@ -339,6 +363,7 @@ aigo 不会污染应用安装目录，所有配置都放在 **用户数据目录
 | `llm_profiles.json` | AI 模型 profile + 主备链配置 |
 | `llm_metrics.jsonl` | AI 调用指标日志（JSONL 流式） |
 | `chat_sessions.json` | 聊天对话历史（多轮上下文 / 归档状态） |
+| `agent_settings.json` | Chat Agent 审批策略、可信目录、Skill 目录、MCP server、永久信任 |
 | `fields_*.json` | 各表字段说明配置 |
 | 其它 `.json` | SQL 历史记录、各工具的状态 |
 
@@ -363,6 +388,7 @@ aigo 不会污染应用安装目录，所有配置都放在 **用户数据目录
 
 ## 开发者文档
 
+- [`aidoc/architecture.md`](aidoc/architecture.md) — 当前软件架构、Chat Agent、Skill、MCP 运行模式
 - [`src-tauri/src/README.md`](src-tauri/src/README.md) — Rust 模块详细说明
 - [`.cursor/rules/git-commit-messages.mdc`](.cursor/rules/git-commit-messages.mdc) — 提交信息规范
 

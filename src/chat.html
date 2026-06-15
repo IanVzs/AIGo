@@ -958,6 +958,93 @@
       .thinking-block.open .thinking-body { border-top: 1px solid var(--border-color); padding-top: 10px; }
       body[data-theme="dark"] .thinking-block { background: var(--bg-secondary); border-color: var(--border-light); }
 
+      /* Agent 工具调用卡片 */
+      .agent-tool-block {
+        margin: 0 0 8px;
+        border-radius: 12px;
+        border: 1px solid var(--border-color);
+        background: var(--bg-secondary);
+        overflow: hidden;
+      }
+      .agent-tool-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 9px 11px;
+        border-bottom: 1px solid var(--border-light);
+      }
+      .agent-tool-title {
+        font-size: 12px;
+        font-weight: 700;
+        color: var(--text-primary);
+      }
+      .agent-tool-risk {
+        margin-left: auto;
+        padding: 2px 7px;
+        border-radius: 999px;
+        font-size: 10px;
+        font-weight: 700;
+      }
+      .agent-tool-risk.risk-low { color: var(--success-color); background: var(--success-bg); }
+      .agent-tool-risk.risk-high { color: var(--error-color); background: var(--error-bg); }
+      .agent-tool-body {
+        padding: 10px 11px 11px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .agent-tool-summary {
+        font-size: 12.5px;
+        color: var(--text-secondary);
+        font-weight: 600;
+      }
+      .agent-tool-reason {
+        font-size: 12px;
+        color: var(--text-muted);
+        line-height: 1.5;
+      }
+      .agent-tool-args,
+      .agent-tool-output {
+        margin: 0;
+        padding: 8px 9px;
+        border-radius: 8px;
+        border: 1px solid var(--border-light);
+        background: var(--bg-tertiary);
+        color: var(--text-secondary);
+        font-size: 11.5px;
+        line-height: 1.45;
+        white-space: pre-wrap;
+        word-break: break-word;
+        max-height: 220px;
+        overflow: auto;
+      }
+      .agent-tool-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      .agent-tool-btn {
+        border: 1px solid var(--border-color);
+        border-radius: 8px;
+        background: var(--bg-tertiary);
+        color: var(--text-secondary);
+        padding: 6px 9px;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .agent-tool-btn:hover {
+        border-color: var(--accent-primary);
+        color: var(--text-primary);
+      }
+      .agent-tool-btn.allow,
+      .agent-tool-btn.session,
+      .agent-tool-btn.permanent {
+        color: var(--accent-primary);
+      }
+      .agent-tool-btn.deny {
+        color: var(--error-color);
+      }
+
       .attachment-item {
         display: inline-flex; align-items: center; gap: 4px;
         padding: 3px 8px 3px 3px; background: var(--bg-secondary); border-radius: 16px;

@@ -1,0 +1,235 @@
+# aigo 架构与 Agent / Skill / MCP 运行模式
+
+本文记录当前 aigo 的软件架构，以及 Chat 本地智能体、Skill、MCP 的管理和运行方式。
+
+## 总体架构
+
+aigo 是一个 Tauri 2 桌面应用：前端是静态 HTML/CSS/JS，系统能力统一通过 Rust/Tauri commands 暴露。没有 Python/Node 常驻后端；即使 MCP server 需要 `node`/`python` 启动，也只是按用户配置临时作为 stdio 子进程运行。
+
+```text
+src/*.html + src/js/*
+  └─ Tauri invoke / Channel
+      └─ src-tauri/src/commands/*
+          ├─ ai.rs / ai_metrics.rs
+          ├─ commands/agent.rs
+          ├─ commands/database.rs + database/*
+          ├─ commands/config.rs / chat_store.rs / history.rs
+          └─ utils/*
+```
+
+核心原则：
+
+- 前端只负责 UI、流式展示、审批卡片和设置页交互。
+- Rust 后端负责所有真实动作：AI HTTP 调用、文件读写、命令执行、MCP stdio 调用、数据库访问。
+- 本地动作统一经过 `commands/agent.rs` 的权限评估、信任规则和高风险拦截。
+- 用户数据统一落在数据目录，可在设置页迁移。
+
+## 前端结构
+
+主要页面：
+
+- `src/index.html`：主壳，底部导航和 iframe 页面切换。
+- `src/chat.html` + `src/js/chat.js`：AI Chat、会话、流式输出、Agent 工具卡片。
+- `src/db.html` + `src/js/db.js`：数据库连接、表浏览、SQL 编辑器、连接探活状态。
+- `src/settings.html` + `src/js/settings/*.js`：主题、数据目录、AI 模型、智能体权限、DevTools。
+- `src/js/tools/*.js`：开发者小工具集合。
+
+前端没有构建链。JS 是浏览器原生脚本，调用后端走 `window.__TAURI__.core.invoke`；流式 AI 走 Tauri `Channel`。
+
+## Rust 后端结构
+
+入口：
+
+- `src-tauri/src/lib.rs`：初始化配置、AI 模块，注册所有 Tauri commands。
+
+主要模块：
+
+- `src-tauri/src/ai.rs`：OpenAI-compatible LLM 调用层，主备链、健康度、流式 SSE 解析。
+- `src-tauri/src/ai_metrics.rs`：LLM 调用指标聚合与 JSONL 落盘。
+- `src-tauri/src/commands/ai.rs`：Chat 页面用的 `ai_chat_stream`、`ai_chat_messages`、模型管理命令。
+- `src-tauri/src/commands/agent.rs`：本地 Agent、工具执行、Skill 扫描、MCP 调用、权限设置。
+- `src-tauri/src/commands/database.rs`：数据库查询、SQL 执行、AI 生成 SQL。
+- `src-tauri/src/database/*`：MySQL/PostgreSQL/Redis 连接池、自动重连和探活。
+- `src-tauri/src/probe_scheduler.rs`：数据库后台探活调度。
+- `src-tauri/src/commands/config.rs`：数据目录和配置 JSON 文件。
+- `src-tauri/src/commands/chat_store.rs`：Chat 会话落盘。
+
+## AI 调用层
+
+LLM 配置保存在 `llm_profiles.json`，由 `ai.rs` 读取。调用流程：
+
+1. 构造 OpenAI-compatible `/chat/completions` 请求。
+2. 按主模型、备用模型、降级模型组成调用链。
+3. 失败会记录健康度，连续失败进入临时冷却。
+4. 流式调用解析 SSE `data:` 行，向前端发送 `start`、`delta`、`reasoning`。
+5. 指标写入 `ai_metrics.rs`。
+
+当前后端会打印真实 AI 请求与返回内容：
+
+- 请求日志包含 `stream`、`profile`、`model`、`base_url`、实际 `messages`。
+- 返回日志包含 `stream`、`profile`、最终 `content`。
+- 不打印 API key 或 Authorization header。
+
+## Chat Agent 工作模式
+
+Agent 不是让模型直接控制电脑，而是“工具请求 + 用户审批 + 后端执行 + 结果回喂”的受控循环。
+
+```text
+用户消息
+  -> chat.js 构造上下文
+  -> agent_run_turn
+  -> LLM 输出普通回复或 aigo_tool_call JSON
+  -> 后端解析工具请求并评估权限
+  -> 前端显示工具审批卡片
+  -> agent_execute_tool 在 Rust 后端执行
+  -> 工具结果作为新 user message 回喂模型
+  -> 最多循环 6 轮
+```
+
+模型请求工具时必须输出结构化 JSON：
+
+```json
+{
+  "aigo_tool_call": {
+    "tool": "read_file",
+    "args": { "path": "/absolute/path" },
+    "reason": "需要读取文件了解上下文"
+  }
+}
+```
+
+目前内置工具：
+
+| 工具 | 作用 | 默认风险 |
+|---|---|---|
+| `list_dir` | 列出可信目录内目录项 | 低 |
+| `read_file` | 读取可信目录内文本文件，大小截断 | 低 |
+| `write_file` | 写入可信目录内文件 | 高 |
+| `run_command` | 在可信 cwd 执行单个命令，带超时和输出截断 | 高 |
+| `mcp_call` | 调用已配置 MCP server 的工具 | 高 |
+
+安全限制：
+
+- 读写路径必须位于可信目录或应用数据目录内。
+- `run_command` 不支持 shell 管道、重定向、多命令；命令行会拆成单个程序和参数。
+- 命令执行有超时，stdout/stderr 有输出上限。
+- 命令环境变量最小化，只保留基础 `PATH`、`HOME`、`LANG`。
+- `rm -rf`、`sudo`、`su`、`mkfs`、`dd`、`shutdown`、`reboot`、`kill -9`、`pkill` 等高风险命令会被后端拦截。
+
+## 审批与信任规则
+
+设置页“智能体权限”管理以下配置，落盘到 `agent_settings.json`：
+
+- `approval_mode`：默认审批策略。
+  - `always_confirm`：每次工具调用都确认。
+  - `read_auto_write_confirm`：读取类自动，写文件/命令/MCP 确认。
+  - `session_trust_first`：优先使用会话信任和永久信任。
+- `trusted_dirs`：可信目录。文件工具和命令 cwd 都必须在这些目录内。
+- `permanent_trusts`：永久信任规则。来自工具卡片的“永久信任”，可在设置页移除。
+- `skill_dirs`：Skill 扫描目录。
+- `mcp_servers`：MCP server 配置。
+
+前端卡片提供：
+
+- 执行一次
+- 本次信任
+- 永久信任
+- 拒绝
+
+注意：永久信任只跳过同一工具/目标的确认，不会跳过后端安全检查和高风险拦截。
+
+## Skill 管理与运行模式
+
+Skill 采用本地目录扫描模式。设置页可添加目录，后端递归寻找 `SKILL.md`，默认会尝试扫描：
+
+- `~/.cursor/skills`
+- `~/.cursor/skills-cursor`
+
+运行时：
+
+1. `agent_run_turn` 读取最新用户消息。
+2. 后端扫描已配置 Skill。
+3. 用 Skill 名称和描述与用户问题做轻量关键词匹配。
+4. 最多取 3 个匹配 Skill。
+5. 将 `SKILL.md` 内容截断后注入系统提示词。
+6. 模型按 Skill 中的流程和约束工作。
+
+当前 Skill 不会自动执行脚本。若 Skill 指示需要执行动作，仍必须通过 `read_file`、`write_file`、`run_command`、`mcp_call` 等工具请求，并走统一审批。
+
+## MCP 管理与运行模式
+
+当前 MCP 支持 stdio server。设置页可配置：
+
+- `id`：server 标识，供 `mcp_call.server_id` 使用。
+- `name`：显示名称。
+- `command`：可执行程序，如 `npx`、`node`、`python`。
+- `args`：JSON 数组形式的参数。
+- `cwd`：可选工作目录。
+- `enabled`：是否启用。
+
+列工具：
+
+1. 设置页点击 `tools`。
+2. 后端临时启动 MCP server 子进程。
+3. 发送 JSON-RPC `initialize`。
+4. 发送 `notifications/initialized`。
+5. 发送 `tools/list`。
+6. 读取 id=2 的响应，展示工具名和描述。
+7. 结束子进程。
+
+调用工具：
+
+1. 模型请求：
+
+```json
+{
+  "aigo_tool_call": {
+    "tool": "mcp_call",
+    "args": {
+      "server_id": "filesystem",
+      "tool_name": "read_file",
+      "arguments": { "path": "/tmp/a.txt" }
+    },
+    "reason": "需要通过 MCP server 读取文件"
+  }
+}
+```
+
+2. 后端按 `mcp_call` 做权限评估。
+3. 前端展示审批卡片。
+4. 用户批准后，后端启动 MCP server，发送 `initialize`、`notifications/initialized`、`tools/call`。
+5. 结果回喂模型。
+
+MCP 调用有 30 秒超时。MCP server 本身由用户配置，aigo 不会内置任意外部服务权限。
+
+## 数据目录文件
+
+常见文件：
+
+| 文件 | 内容 |
+|---|---|
+| `llm_profiles.json` | AI 模型 profile、主模型、备用链 |
+| `llm_metrics.jsonl` | AI 调用指标 |
+| `chat_sessions.json` | Chat 会话历史 |
+| `agent_settings.json` | Agent 审批策略、可信目录、Skill 目录、MCP server、永久信任 |
+| `db_connections.json` | 数据库连接配置 |
+| `api_test_data.json` | API 测试工具数据 |
+| `sql_snippets.json` | SQL / Redis 片段 |
+| `fields_*.json` | 数据表字段说明 |
+
+## 添加新本地工具
+
+1. 在 `src-tauri/src/commands/agent.rs` 定义参数、摘要、信任 key。
+2. 在 `assess_request` 中加入权限评估。
+3. 在 `execute_tool_checked` 中分发到执行函数。
+4. 在 `agent_tool_prompt` 里描述工具 JSON 协议。
+5. 在 `src/js/chat.js` 中补工具名称和摘要显示。
+6. 加单元测试覆盖解析和高风险策略。
+
+## 已知边界
+
+- 当前 MCP 只支持 stdio 模式，不支持 SSE/HTTP MCP transport。
+- Skill 匹配是轻量关键词匹配，不是向量检索。
+- MCP tools 刷新会临时启动 server；如果 server 初始化很慢或需要交互登录，会超时或失败。
+- `run_command` 为安全起见不走 shell，不支持管道和重定向。
+- Agent 工具循环上限为 6 轮。

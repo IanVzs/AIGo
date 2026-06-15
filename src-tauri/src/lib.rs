@@ -17,16 +17,14 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             // 工具命令
-            utils::greet, 
+            utils::greet,
             utils::log_frontend_message,
             utils::open_window_operations_menu,
-            
             // 连接管理命令
             commands::save_connection,
             commands::get_connections,
             commands::delete_connection,
             commands::reconnect_connection,
-            
             // 数据库操作命令
             commands::get_databases,
             commands::get_table_structure,
@@ -37,35 +35,28 @@ pub fn run() {
             commands::get_pg_tables,
             commands::execute_sql_paged,
             commands::generate_sql_from_nl,
-            
             // 历史记录命令
             commands::save_pinned_history,
             commands::load_pinned_history,
             commands::delete_pinned_history,
-            
             // 字段配置命令
             commands::save_fields_config,
             commands::load_fields_config,
-            
             // 配置目录命令
             commands::get_data_directory,
             commands::set_data_directory,
             commands::migrate_data_files,
             commands::get_data_files_info,
-            
             // 接口测试数据命令
             commands::save_api_test_data,
             commands::load_api_test_data,
             commands::delete_api_test_data,
-            
             // 数据库连接配置命令
             commands::save_db_connection_config,
             commands::load_db_connection_configs,
             commands::delete_db_connection_config,
-            
             // HTTP请求命令（定义在 commands::http_send，供 generate_handler 生成桥接）
             commands::http_send::send_http_request,
-
             // AI / 模型管理命令
             commands::ai::get_llm_profiles,
             commands::ai::add_llm_profile,
@@ -82,17 +73,25 @@ pub fn run() {
             commands::ai::ai_chat_messages,
             commands::ai::ai_chat_stream,
             commands::ai::stop_ai_stream,
-
+            // Chat 本地智能体工具
+            commands::agent::agent_get_settings,
+            commands::agent::agent_save_settings,
+            commands::agent::agent_forget_trust,
+            commands::agent::agent_scan_skills,
+            commands::agent::agent_mcp_list_tools,
+            commands::agent::agent_assess_tool_request,
+            commands::agent::agent_execute_tool,
+            commands::agent::agent_run_turn,
+            commands::agent::agent_stop_stream,
+            commands::agent::agent_max_tool_rounds,
             // 聊天会话持久化（多轮对话 / 历史归档）
             commands::chat_store::chat_load_sessions,
             commands::chat_store::chat_save_session,
             commands::chat_store::chat_delete_session,
             commands::chat_store::chat_clear_sessions,
-
             // 常用 SQL / Redis 片段的分类管理
             commands::sql_store::sql_snippets_load,
             commands::sql_store::sql_snippets_save,
-
             // 数据库连接探活与轮询
             commands::probe::start_probe_loop,
             commands::probe::stop_probe_loop,

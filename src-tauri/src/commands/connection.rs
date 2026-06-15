@@ -1,4 +1,6 @@
-use crate::database::{ConnectionManager, DatabaseConnection};
+use crate::database::{AutoReconnectEvent, ConnectionManager, DatabaseConnection};
+use crate::probe_scheduler;
+use tauri::{AppHandle, Emitter};
 
 #[tauri::command]
 pub fn save_connection(db_type: String, name: String, url: String) -> Result<String, String> {
@@ -37,8 +39,9 @@ pub fn delete_connection(connection_id: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn reconnect_connection(connection_id: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+pub async fn reconnect_connection(app: AppHandle, connection_id: String) -> Result<String, String> {
+    let event_connection_id = connection_id.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let conn = ConnectionManager::get_connection(&connection_id)?;
         ConnectionManager::delete_pool(&connection_id);
 
@@ -56,5 +59,19 @@ pub async fn reconnect_connection(connection_id: String) -> Result<String, Strin
         Ok(format!("连接 {} 已重新连接", conn.name))
     })
     .await
-    .map_err(|e| format!("重新连接任务失败: {}", e))?
+    .map_err(|e| format!("重新连接任务失败: {}", e))?;
+
+    if result.is_ok() {
+        probe_scheduler::clear_dead_marker(&event_connection_id);
+        let event = AutoReconnectEvent {
+            connection_id: event_connection_id,
+            success: true,
+            message: result.as_ref().cloned().unwrap_or_else(|_| "重新连接成功".to_string()),
+        };
+        if let Err(err) = app.emit("db-auto-reconnect", &event) {
+            eprintln!("[DATABASE] emit db-auto-reconnect 失败: {}", err);
+        }
+    }
+
+    result
 }

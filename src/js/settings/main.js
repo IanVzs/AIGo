@@ -11,5 +11,6 @@
     SettingsDataDirectory.init();
     SettingsDevtools.init();
     if (window.SettingsAI) SettingsAI.init();
+    if (window.SettingsAgent) SettingsAgent.init();
   });
 })();

@@ -207,7 +207,8 @@ impl HealthTracker {
         list.push(now);
 
         if list.len() >= self.threshold && self.demoted_until.get(pid).is_none() {
-            self.demoted_until.insert(pid.to_string(), now + self.cooldown);
+            self.demoted_until
+                .insert(pid.to_string(), now + self.cooldown);
             return true;
         }
         false
@@ -238,7 +239,11 @@ impl HealthTracker {
         let recent = self
             .failures
             .get(pid)
-            .map(|list| list.iter().filter(|&&t| now.duration_since(t) < self.window).count())
+            .map(|list| {
+                list.iter()
+                    .filter(|&&t| now.duration_since(t) < self.window)
+                    .count()
+            })
             .unwrap_or(0);
 
         HealthInfo {
@@ -305,8 +310,8 @@ pub fn save_config(cfg: &LLMConfig) -> Result<(), AIError> {
         let _ = fs::create_dir_all(parent);
     }
 
-    let json = serde_json::to_string_pretty(cfg)
-        .map_err(|e| AIError::ConfigError(e.to_string()))?;
+    let json =
+        serde_json::to_string_pretty(cfg).map_err(|e| AIError::ConfigError(e.to_string()))?;
 
     fs::write(&path, json).map_err(|e| AIError::ConfigError(e.to_string()))?;
 
@@ -357,6 +362,28 @@ fn build_active_chain() -> Vec<LLMProfile> {
     chain
 }
 
+fn log_chat_request(profile: &LLMProfile, messages: &[ChatMessage], stream: bool) {
+    let messages_json = serde_json::to_string_pretty(messages)
+        .unwrap_or_else(|e| format!("序列化 messages 失败: {}", e));
+    ai_log!(
+        "AI 请求 => stream={}, profile={}, model={}, base_url={}\nmessages:\n{}",
+        stream,
+        profile.id,
+        profile.model,
+        profile.base_url,
+        messages_json
+    );
+}
+
+fn log_chat_response(profile_id: &str, stream: bool, content: &str) {
+    ai_log!(
+        "AI 返回 <= stream={}, profile={}\ncontent:\n{}",
+        stream,
+        profile_id,
+        content
+    );
+}
+
 fn call_one(profile: &LLMProfile, messages: &[ChatMessage]) -> Result<ChatResponse, AIError> {
     let url = format!(
         "{}/chat/completions",
@@ -371,6 +398,8 @@ fn call_one(profile: &LLMProfile, messages: &[ChatMessage]) -> Result<ChatRespon
         max_tokens: profile.max_tokens,
         stream: None,
     };
+
+    log_chat_request(profile, messages, false);
 
     let resp = HTTP_CLIENT
         .post(&url)
@@ -407,7 +436,10 @@ where
 {
     use std::io::BufRead;
 
-    let url = format!("{}/chat/completions", profile.base_url.trim_end_matches('/'));
+    let url = format!(
+        "{}/chat/completions",
+        profile.base_url.trim_end_matches('/')
+    );
 
     let req = ChatRequest {
         model: profile.model.clone(),
@@ -417,6 +449,8 @@ where
         max_tokens: profile.max_tokens,
         stream: Some(true),
     };
+
+    log_chat_request(profile, messages, true);
 
     let resp = HTTP_CLIENT
         .post(&url)
@@ -478,7 +512,10 @@ where
 }
 
 fn input_chars(messages: &[ChatMessage]) -> u64 {
-    messages.iter().map(|m| m.content.chars().count() as u64).sum()
+    messages
+        .iter()
+        .map(|m| m.content.chars().count() as u64)
+        .sum()
 }
 
 fn role_of(pid: &str, cfg: &LLMConfig) -> String {
@@ -540,6 +577,7 @@ fn run_chain(
                     let duration = started.elapsed().as_millis() as u64;
                     health.record_success(&pid);
                     ai_log!("模型 {} 调用成功", pid);
+                    log_chat_response(&pid, false, &content);
 
                     ai_metrics::record(Record {
                         ts: ai_metrics::iso_now(),
@@ -637,6 +675,7 @@ where
                 let duration = started.elapsed().as_millis() as u64;
                 health.record_success(&pid);
                 ai_log!("模型 {} 流式调用成功", pid);
+                log_chat_response(&pid, true, &content);
 
                 ai_metrics::record(Record {
                     ts: ai_metrics::iso_now(),
@@ -687,7 +726,10 @@ where
     Err(AIError::AllProfilesFailed(errors))
 }
 
-pub fn chat_with_system(user_prompt: &str, system_prompt: Option<&str>) -> Result<(String, String), AIError> {
+pub fn chat_with_system(
+    user_prompt: &str,
+    system_prompt: Option<&str>,
+) -> Result<(String, String), AIError> {
     let mut messages = Vec::new();
     if let Some(sys) = system_prompt {
         messages.push(ChatMessage {
@@ -702,7 +744,11 @@ pub fn chat_with_system(user_prompt: &str, system_prompt: Option<&str>) -> Resul
     chat(&messages)
 }
 
-pub fn generate_sql(nl: &str, db_type: &str, schema_hint: Option<&str>) -> Result<(String, String), AIError> {
+pub fn generate_sql(
+    nl: &str,
+    db_type: &str,
+    schema_hint: Option<&str>,
+) -> Result<(String, String), AIError> {
     let system = format!(
         "你是一个专业的 {} 数据库 SQL 专家。只输出可直接执行的 SQL，不要解释，不要 markdown 代码块。",
         db_type
@@ -718,8 +764,12 @@ pub fn generate_sql(nl: &str, db_type: &str, schema_hint: Option<&str>) -> Resul
     chat_with_system(&user, Some(&system))
 }
 
-pub fn generate_redis_command(nl: &str, key_info: Option<&str>) -> Result<(String, String), AIError> {
-    let system = "你是一个 Redis 专家。只输出可直接执行的 Redis 命令或 Lua 脚本，不要任何解释或 markdown。";
+pub fn generate_redis_command(
+    nl: &str,
+    key_info: Option<&str>,
+) -> Result<(String, String), AIError> {
+    let system =
+        "你是一个 Redis 专家。只输出可直接执行的 Redis 命令或 Lua 脚本，不要任何解释或 markdown。";
     let mut user = format!("需求: {}\n", nl);
     if let Some(info) = key_info {
         user.push_str(&format!("键信息: {}\n", info));
@@ -755,7 +805,14 @@ pub fn mask_api_key(key: &str) -> String {
         return "*".repeat(chars.len().max(0));
     }
     let head: String = chars.iter().take(4).collect();
-    let tail: String = chars.iter().rev().take(4).collect::<String>().chars().rev().collect();
+    let tail: String = chars
+        .iter()
+        .rev()
+        .take(4)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
     format!("{}…{}", head, tail)
 }
 
@@ -844,7 +901,10 @@ pub fn set_backups(ids: Vec<String>) -> Result<(), AIError> {
     let cfg = get_config();
     for id in &ids {
         if !cfg.profiles.iter().any(|p| &p.id == id) {
-            return Err(AIError::ConfigError(format!("backup profile {} 不存在", id)));
+            return Err(AIError::ConfigError(format!(
+                "backup profile {} 不存在",
+                id
+            )));
         }
     }
     let mut new_cfg = cfg;

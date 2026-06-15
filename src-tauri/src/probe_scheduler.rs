@@ -74,10 +74,10 @@ pub fn stop() {
 }
 
 /// 用户主动触发的重连 / 重新探活时调用，把该连接从 dead 集合移除，
-/// 下次 tick 会再次探活它。
-pub fn clear_dead_marker(connection_id: &str) {
+/// 下次 tick 会再次探活它。返回值表示该连接此前是否被标记为 dead。
+pub fn clear_dead_marker(connection_id: &str) -> bool {
     let mut guard = state().lock().unwrap();
-    guard.dead_connections.remove(connection_id);
+    guard.dead_connections.remove(connection_id)
 }
 
 async fn tick_once(app: &AppHandle) {

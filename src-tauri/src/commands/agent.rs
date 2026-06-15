@@ -1,0 +1,1405 @@
+// Copyright (c) 2026 IanVzs. All rights reserved.
+
+use crate::ai::{self, ChatMessage};
+use crate::commands::config::get_data_dir;
+use once_cell::sync::Lazy;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::command;
+use tauri::ipc::Channel;
+
+const SETTINGS_FILE: &str = "agent_settings.json";
+const MAX_READ_BYTES: u64 = 256 * 1024;
+const MAX_WRITE_BYTES: usize = 512 * 1024;
+const MAX_COMMAND_OUTPUT_BYTES: usize = 96 * 1024;
+const MAX_SKILL_BYTES: usize = 48 * 1024;
+const MAX_LIST_ENTRIES: usize = 200;
+const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 20;
+const MAX_TOOL_ROUNDS: u8 = 6;
+const MCP_TIMEOUT_SECS: u64 = 30;
+
+static AGENT_CANCEL: Lazy<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentApprovalMode {
+    AlwaysConfirm,
+    ReadAutoWriteConfirm,
+    SessionTrustFirst,
+}
+
+impl Default for AgentApprovalMode {
+    fn default() -> Self {
+        Self::ReadAutoWriteConfirm
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentTrustRule {
+    pub id: String,
+    pub tool: String,
+    pub pattern: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentMcpServerConfig {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSettings {
+    #[serde(default)]
+    pub approval_mode: AgentApprovalMode,
+    #[serde(default)]
+    pub trusted_dirs: Vec<String>,
+    #[serde(default)]
+    pub permanent_trusts: Vec<AgentTrustRule>,
+    #[serde(default)]
+    pub skill_dirs: Vec<String>,
+    #[serde(default)]
+    pub mcp_servers: Vec<AgentMcpServerConfig>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentSkillInfo {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub description: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentMcpToolInfo {
+    pub server_id: String,
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentToolRequest {
+    pub tool: String,
+    #[serde(default)]
+    pub args: Value,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentToolApproval {
+    #[serde(default)]
+    pub approved: bool,
+    #[serde(default)]
+    pub remember: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentPolicyDecision {
+    pub allowed: bool,
+    pub needs_approval: bool,
+    pub blocked: bool,
+    pub risk_level: String,
+    pub reason: String,
+    pub summary: String,
+    pub trust_key: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentToolResult {
+    pub ok: bool,
+    pub output: String,
+    pub error: Option<String>,
+    pub truncated: bool,
+    pub meta: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentReply {
+    pub reply: String,
+    pub profile_id: String,
+    pub tool_request: Option<AgentToolRequest>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum AgentStreamEvent {
+    Start {
+        profile_id: String,
+    },
+    Delta {
+        text: String,
+    },
+    Reasoning {
+        text: String,
+    },
+    ToolRequest {
+        request: AgentToolRequest,
+        decision: AgentPolicyDecision,
+    },
+}
+
+fn settings_file() -> PathBuf {
+    let dir = get_data_dir();
+    if !dir.exists() {
+        let _ = fs::create_dir_all(&dir);
+    }
+    dir.join(SETTINGS_FILE)
+}
+
+fn now_ts() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn default_settings() -> AgentSettings {
+    let mut skill_dirs = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        for rel in [".cursor/skills", ".cursor/skills-cursor"] {
+            let path = home.join(rel);
+            if path.exists() {
+                skill_dirs.push(path.to_string_lossy().to_string());
+            }
+        }
+    }
+    AgentSettings {
+        approval_mode: AgentApprovalMode::default(),
+        trusted_dirs: vec![workspace_root().to_string_lossy().to_string()],
+        permanent_trusts: Vec::new(),
+        skill_dirs,
+        mcp_servers: Vec::new(),
+    }
+}
+
+fn load_settings_inner() -> AgentSettings {
+    let file = settings_file();
+    if !file.exists() {
+        return default_settings();
+    }
+    match fs::read_to_string(&file)
+        .ok()
+        .and_then(|s| serde_json::from_str::<AgentSettings>(&s).ok())
+    {
+        Some(mut settings) => {
+            normalize_settings(&mut settings);
+            settings
+        }
+        None => default_settings(),
+    }
+}
+
+fn save_settings_inner(mut settings: AgentSettings) -> Result<AgentSettings, String> {
+    normalize_settings(&mut settings);
+    let json = serde_json::to_string_pretty(&settings)
+        .map_err(|e| format!("序列化智能体设置失败: {}", e))?;
+    fs::write(settings_file(), json).map_err(|e| format!("写入智能体设置失败: {}", e))?;
+    Ok(settings)
+}
+
+fn normalize_settings(settings: &mut AgentSettings) {
+    let workspace = workspace_root().to_string_lossy().to_string();
+    if !settings.trusted_dirs.iter().any(|d| d == &workspace) {
+        settings.trusted_dirs.insert(0, workspace);
+    }
+    settings.trusted_dirs.sort();
+    settings.trusted_dirs.dedup();
+    settings.skill_dirs.sort();
+    settings.skill_dirs.dedup();
+    settings
+        .permanent_trusts
+        .retain(|r| !r.tool.trim().is_empty() && !r.pattern.trim().is_empty());
+    settings
+        .mcp_servers
+        .retain(|s| !s.id.trim().is_empty() && !s.command.trim().is_empty());
+}
+
+#[command]
+pub fn agent_get_settings() -> Result<AgentSettings, String> {
+    Ok(load_settings_inner())
+}
+
+#[command]
+pub fn agent_save_settings(settings: AgentSettings) -> Result<AgentSettings, String> {
+    save_settings_inner(settings)
+}
+
+#[command]
+pub fn agent_forget_trust(id: String) -> Result<AgentSettings, String> {
+    let mut settings = load_settings_inner();
+    settings.permanent_trusts.retain(|r| r.id != id);
+    save_settings_inner(settings)
+}
+
+#[command]
+pub fn agent_scan_skills() -> Result<Vec<AgentSkillInfo>, String> {
+    Ok(scan_skills(&load_settings_inner()))
+}
+
+#[command]
+pub async fn agent_mcp_list_tools(server_id: String) -> Result<Vec<AgentMcpToolInfo>, String> {
+    tokio::task::spawn_blocking(move || {
+        let settings = load_settings_inner();
+        let server = settings
+            .mcp_servers
+            .iter()
+            .find(|s| s.id == server_id && s.enabled)
+            .cloned()
+            .ok_or_else(|| "MCP server 不存在或未启用".to_string())?;
+        mcp_list_tools(&server)
+    })
+    .await
+    .map_err(|e| format!("MCP tools/list 任务失败: {}", e))?
+}
+
+#[command]
+pub fn agent_assess_tool_request(
+    request: AgentToolRequest,
+    _session_id: Option<String>,
+) -> Result<AgentPolicyDecision, String> {
+    assess_request(&request, &load_settings_inner())
+}
+
+#[command]
+pub async fn agent_execute_tool(
+    request: AgentToolRequest,
+    approval: Option<AgentToolApproval>,
+) -> Result<AgentToolResult, String> {
+    tokio::task::spawn_blocking(move || execute_tool_checked(request, approval))
+        .await
+        .map_err(|e| format!("工具任务失败: {}", e))?
+}
+
+fn execute_tool_checked(
+    request: AgentToolRequest,
+    approval: Option<AgentToolApproval>,
+) -> Result<AgentToolResult, String> {
+    let mut settings = load_settings_inner();
+    let decision = assess_request(&request, &settings)?;
+    let approval = approval.unwrap_or(AgentToolApproval {
+        approved: false,
+        remember: false,
+    });
+
+    if decision.blocked {
+        return Err(decision.reason);
+    }
+    if decision.needs_approval && !approval.approved {
+        return Err("该工具调用需要用户确认".to_string());
+    }
+
+    let result = match request.tool.as_str() {
+        "list_dir" => tool_list_dir(&request),
+        "read_file" => tool_read_file(&request),
+        "write_file" => tool_write_file(&request),
+        "run_command" => tool_run_command(&request),
+        "mcp_call" => tool_mcp_call(&request),
+        _ => Err(format!("未知工具: {}", request.tool)),
+    }?;
+
+    if approval.approved && approval.remember && !decision.trust_key.is_empty() {
+        let exists = settings
+            .permanent_trusts
+            .iter()
+            .any(|r| r.tool == request.tool && r.pattern == decision.trust_key);
+        if !exists {
+            settings.permanent_trusts.push(AgentTrustRule {
+                id: format!("trust_{}", now_ts()),
+                tool: request.tool,
+                pattern: decision.trust_key,
+                cwd: string_arg(&request.args, "cwd"),
+                created_at: now_ts(),
+            });
+            let _ = save_settings_inner(settings);
+        }
+    }
+
+    Ok(result)
+}
+
+fn assess_request(
+    request: &AgentToolRequest,
+    settings: &AgentSettings,
+) -> Result<AgentPolicyDecision, String> {
+    let tool = request.tool.as_str();
+    let summary = summarize_request(request);
+    let trust_key = trust_key_for(request);
+    let mut decision = AgentPolicyDecision {
+        allowed: false,
+        needs_approval: true,
+        blocked: false,
+        risk_level: "high".to_string(),
+        reason: "需要确认后执行".to_string(),
+        summary,
+        trust_key: trust_key.clone(),
+    };
+
+    match tool {
+        "list_dir" | "read_file" => {
+            let path =
+                string_arg(&request.args, "path").ok_or_else(|| "缺少 path 参数".to_string())?;
+            ensure_path_allowed(&path, settings, false)?;
+            decision.risk_level = "low".to_string();
+            decision.needs_approval =
+                matches!(settings.approval_mode, AgentApprovalMode::AlwaysConfirm);
+            decision.allowed =
+                !decision.needs_approval || trust_matches(tool, &trust_key, settings);
+            decision.reason = if decision.allowed {
+                "读取类工具已按当前策略允许".to_string()
+            } else {
+                "当前策略要求读取前确认".to_string()
+            };
+        }
+        "write_file" => {
+            let path =
+                string_arg(&request.args, "path").ok_or_else(|| "缺少 path 参数".to_string())?;
+            ensure_path_allowed(&path, settings, true)?;
+            decision.risk_level = "high".to_string();
+            decision.allowed = trust_matches(tool, &trust_key, settings);
+            decision.needs_approval = !decision.allowed;
+            decision.reason = if decision.allowed {
+                "已匹配永久信任规则".to_string()
+            } else {
+                "写入文件需要用户确认".to_string()
+            };
+        }
+        "run_command" => {
+            let command = string_arg(&request.args, "command")
+                .ok_or_else(|| "缺少 command 参数".to_string())?;
+            let cwd = string_arg(&request.args, "cwd")
+                .unwrap_or_else(|| workspace_root().to_string_lossy().to_string());
+            ensure_path_allowed(&cwd, settings, false)?;
+            if let Some(reason) = blocked_command_reason(&command) {
+                decision.blocked = true;
+                decision.needs_approval = false;
+                decision.reason = reason;
+                return Ok(decision);
+            }
+            decision.risk_level = "high".to_string();
+            decision.allowed = trust_matches(tool, &trust_key, settings);
+            decision.needs_approval = !decision.allowed;
+            decision.reason = if decision.allowed {
+                "已匹配永久信任规则".to_string()
+            } else {
+                "执行命令需要用户确认".to_string()
+            };
+        }
+        "mcp_call" => {
+            let server_id = string_arg(&request.args, "server_id")
+                .ok_or_else(|| "缺少 server_id 参数".to_string())?;
+            let tool_name = string_arg(&request.args, "tool_name")
+                .ok_or_else(|| "缺少 tool_name 参数".to_string())?;
+            let server_exists = settings
+                .mcp_servers
+                .iter()
+                .any(|s| s.id == server_id && s.enabled);
+            if !server_exists {
+                return Err("MCP server 不存在或未启用".to_string());
+            }
+            decision.risk_level = "high".to_string();
+            decision.allowed = trust_matches(tool, &trust_key, settings);
+            decision.needs_approval = !decision.allowed;
+            decision.reason = if decision.allowed {
+                "已匹配永久信任规则".to_string()
+            } else {
+                format!("调用 MCP 工具 {} 需要用户确认", tool_name)
+            };
+        }
+        _ => return Err(format!("未知工具: {}", tool)),
+    }
+
+    Ok(decision)
+}
+
+fn trust_matches(tool: &str, trust_key: &str, settings: &AgentSettings) -> bool {
+    settings
+        .permanent_trusts
+        .iter()
+        .any(|r| r.tool == tool && r.pattern == trust_key)
+}
+
+fn string_arg(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn usize_arg(args: &Value, key: &str, default: usize, max: usize) -> usize {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(default)
+        .min(max)
+}
+
+fn trust_key_for(request: &AgentToolRequest) -> String {
+    match request.tool.as_str() {
+        "run_command" => {
+            let cwd = string_arg(&request.args, "cwd")
+                .unwrap_or_else(|| workspace_root().to_string_lossy().to_string());
+            let command = string_arg(&request.args, "command").unwrap_or_default();
+            format!("{}::{}", normalize_display_path(&cwd), command.trim())
+        }
+        "read_file" | "list_dir" | "write_file" => string_arg(&request.args, "path")
+            .map(|p| normalize_display_path(&p))
+            .unwrap_or_default(),
+        "mcp_call" => {
+            let server = string_arg(&request.args, "server_id").unwrap_or_default();
+            let tool = string_arg(&request.args, "tool_name").unwrap_or_default();
+            format!("{}::{}", server, tool)
+        }
+        _ => String::new(),
+    }
+}
+
+fn summarize_request(request: &AgentToolRequest) -> String {
+    match request.tool.as_str() {
+        "list_dir" => format!(
+            "列出目录 {}",
+            string_arg(&request.args, "path").unwrap_or_default()
+        ),
+        "read_file" => format!(
+            "读取文件 {}",
+            string_arg(&request.args, "path").unwrap_or_default()
+        ),
+        "write_file" => format!(
+            "写入文件 {}",
+            string_arg(&request.args, "path").unwrap_or_default()
+        ),
+        "run_command" => format!(
+            "执行命令 {}",
+            string_arg(&request.args, "command").unwrap_or_default()
+        ),
+        "mcp_call" => format!(
+            "调用 MCP 工具 {} / {}",
+            string_arg(&request.args, "server_id").unwrap_or_default(),
+            string_arg(&request.args, "tool_name").unwrap_or_default()
+        ),
+        other => format!("调用工具 {}", other),
+    }
+}
+
+fn normalize_display_path(path: &str) -> String {
+    PathBuf::from(path)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(path))
+        .to_string_lossy()
+        .to_string()
+}
+
+fn allowed_roots(settings: &AgentSettings) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = settings.trusted_dirs.iter().map(PathBuf::from).collect();
+    roots.push(get_data_dir());
+    roots
+        .into_iter()
+        .filter_map(|p| p.canonicalize().ok())
+        .collect()
+}
+
+fn ensure_path_allowed(
+    path: &str,
+    settings: &AgentSettings,
+    for_write: bool,
+) -> Result<PathBuf, String> {
+    let raw = PathBuf::from(path);
+    let check_path = if raw.exists() {
+        raw.canonicalize()
+            .map_err(|e| format!("路径解析失败: {}", e))?
+    } else if for_write {
+        let parent = raw
+            .parent()
+            .ok_or_else(|| "写入路径缺少父目录".to_string())?;
+        let parent = parent
+            .canonicalize()
+            .map_err(|e| format!("父目录不存在或不可访问: {}", e))?;
+        let file_name = raw
+            .file_name()
+            .ok_or_else(|| "写入路径缺少文件名".to_string())?;
+        parent.join(file_name)
+    } else {
+        return Err("路径不存在".to_string());
+    };
+
+    let roots = allowed_roots(settings);
+    if roots.iter().any(|root| check_path.starts_with(root)) {
+        Ok(check_path)
+    } else {
+        Err("路径不在可信目录内，请先到设置中添加可信目录".to_string())
+    }
+}
+
+fn tool_list_dir(request: &AgentToolRequest) -> Result<AgentToolResult, String> {
+    let settings = load_settings_inner();
+    let path = string_arg(&request.args, "path").ok_or_else(|| "缺少 path 参数".to_string())?;
+    let path = ensure_path_allowed(&path, &settings, false)?;
+    if !path.is_dir() {
+        return Err("目标不是目录".to_string());
+    }
+
+    let mut lines = Vec::new();
+    let mut total = 0usize;
+    for entry in fs::read_dir(&path).map_err(|e| format!("读取目录失败: {}", e))? {
+        let entry = entry.map_err(|e| format!("读取目录项失败: {}", e))?;
+        total += 1;
+        if lines.len() >= MAX_LIST_ENTRIES {
+            continue;
+        }
+        let meta = entry.metadata().ok();
+        let kind = if meta.as_ref().map(|m| m.is_dir()).unwrap_or(false) {
+            "dir"
+        } else {
+            "file"
+        };
+        let size = meta.map(|m| m.len()).unwrap_or(0);
+        lines.push(format!(
+            "{}\t{}\t{}",
+            kind,
+            size,
+            entry.file_name().to_string_lossy()
+        ));
+    }
+
+    Ok(AgentToolResult {
+        ok: true,
+        output: lines.join("\n"),
+        error: None,
+        truncated: total > lines.len(),
+        meta: serde_json::json!({ "path": path, "entries": lines.len(), "total_seen": total }),
+    })
+}
+
+fn tool_read_file(request: &AgentToolRequest) -> Result<AgentToolResult, String> {
+    let settings = load_settings_inner();
+    let path = string_arg(&request.args, "path").ok_or_else(|| "缺少 path 参数".to_string())?;
+    let path = ensure_path_allowed(&path, &settings, false)?;
+    if !path.is_file() {
+        return Err("目标不是文件".to_string());
+    }
+    let meta = fs::metadata(&path).map_err(|e| format!("读取文件信息失败: {}", e))?;
+    let limit = usize_arg(
+        &request.args,
+        "max_bytes",
+        MAX_READ_BYTES as usize,
+        MAX_READ_BYTES as usize,
+    );
+    let mut file = fs::File::open(&path).map_err(|e| format!("打开文件失败: {}", e))?;
+    let mut buf = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(limit as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取文件失败: {}", e))?;
+
+    if buf.iter().any(|b| *b == 0) {
+        return Err("文件看起来是二进制内容，暂不读取".to_string());
+    }
+
+    let output = String::from_utf8_lossy(&buf).to_string();
+    Ok(AgentToolResult {
+        ok: true,
+        output,
+        error: None,
+        truncated: meta.len() > buf.len() as u64,
+        meta: serde_json::json!({ "path": path, "size": meta.len(), "read_bytes": buf.len() }),
+    })
+}
+
+fn tool_write_file(request: &AgentToolRequest) -> Result<AgentToolResult, String> {
+    let settings = load_settings_inner();
+    let path = string_arg(&request.args, "path").ok_or_else(|| "缺少 path 参数".to_string())?;
+    let content = string_arg(&request.args, "content").unwrap_or_default();
+    if content.len() > MAX_WRITE_BYTES {
+        return Err(format!("写入内容超过 {} bytes 限制", MAX_WRITE_BYTES));
+    }
+    let path = ensure_path_allowed(&path, &settings, true)?;
+    let existed = path.exists();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {}", e))?;
+    }
+    fs::write(&path, content.as_bytes()).map_err(|e| format!("写入文件失败: {}", e))?;
+    Ok(AgentToolResult {
+        ok: true,
+        output: format!(
+            "已写入 {} bytes 到 {}",
+            content.len(),
+            path.to_string_lossy()
+        ),
+        error: None,
+        truncated: false,
+        meta: serde_json::json!({ "path": path, "bytes": content.len(), "overwrote": existed }),
+    })
+}
+
+fn tool_run_command(request: &AgentToolRequest) -> Result<AgentToolResult, String> {
+    let settings = load_settings_inner();
+    let command =
+        string_arg(&request.args, "command").ok_or_else(|| "缺少 command 参数".to_string())?;
+    if let Some(reason) = blocked_command_reason(&command) {
+        return Err(reason);
+    }
+    let cwd = string_arg(&request.args, "cwd")
+        .unwrap_or_else(|| workspace_root().to_string_lossy().to_string());
+    let cwd = ensure_path_allowed(&cwd, &settings, false)?;
+    if !cwd.is_dir() {
+        return Err("cwd 不是目录".to_string());
+    }
+    let timeout_secs = request
+        .args
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
+        .clamp(1, 120);
+    let parts = split_command_line(&command)?;
+    let (program, args) = parts.split_first().ok_or_else(|| "命令为空".to_string())?;
+
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(&cwd)
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        )
+        .env("HOME", std::env::var("HOME").unwrap_or_default())
+        .env(
+            "LANG",
+            std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".to_string()),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动命令失败: {}", e))?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let mut timed_out = false;
+    loop {
+        match child
+            .try_wait()
+            .map_err(|e| format!("等待命令失败: {}", e))?
+        {
+            Some(_) => break,
+            None if std::time::Instant::now() >= deadline => {
+                timed_out = true;
+                let _ = child.kill();
+                break;
+            }
+            None => std::thread::sleep(Duration::from_millis(80)),
+        }
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("收集命令输出失败: {}", e))?;
+    let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let truncated = truncate_string(&mut stdout, MAX_COMMAND_OUTPUT_BYTES)
+        || truncate_string(&mut stderr, MAX_COMMAND_OUTPUT_BYTES / 2);
+    let exit_code = output
+        .status
+        .code()
+        .unwrap_or(if timed_out { 124 } else { -1 });
+
+    Ok(AgentToolResult {
+        ok: output.status.success() && !timed_out,
+        output: format!(
+            "exit_code: {}\ntimed_out: {}\n\nstdout:\n{}\n\nstderr:\n{}",
+            exit_code, timed_out, stdout, stderr
+        ),
+        error: if timed_out {
+            Some("命令超时，已终止".to_string())
+        } else if output.status.success() {
+            None
+        } else {
+            Some(format!("命令退出码 {}", exit_code))
+        },
+        truncated,
+        meta: serde_json::json!({
+            "command": command,
+            "cwd": cwd,
+            "exit_code": exit_code,
+            "timed_out": timed_out
+        }),
+    })
+}
+
+fn tool_mcp_call(request: &AgentToolRequest) -> Result<AgentToolResult, String> {
+    let settings = load_settings_inner();
+    let server_id =
+        string_arg(&request.args, "server_id").ok_or_else(|| "缺少 server_id 参数".to_string())?;
+    let tool_name =
+        string_arg(&request.args, "tool_name").ok_or_else(|| "缺少 tool_name 参数".to_string())?;
+    let arguments = request
+        .args
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let server = settings
+        .mcp_servers
+        .iter()
+        .find(|s| s.id == server_id && s.enabled)
+        .cloned()
+        .ok_or_else(|| "MCP server 不存在或未启用".to_string())?;
+
+    let result = mcp_call_tool(&server, &tool_name, arguments)?;
+    Ok(AgentToolResult {
+        ok: true,
+        output: serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string()),
+        error: None,
+        truncated: false,
+        meta: serde_json::json!({ "server_id": server.id, "tool_name": tool_name }),
+    })
+}
+
+fn scan_skills(settings: &AgentSettings) -> Vec<AgentSkillInfo> {
+    let mut out = Vec::new();
+    for dir in &settings.skill_dirs {
+        let root = PathBuf::from(dir);
+        if !root.exists() || !root.is_dir() {
+            continue;
+        }
+        collect_skills(&root, &mut out, 0);
+        if out.len() >= 200 {
+            break;
+        }
+    }
+    out
+}
+
+fn collect_skills(dir: &Path, out: &mut Vec<AgentSkillInfo>, depth: usize) {
+    if depth > 3 || out.len() >= 200 {
+        return;
+    }
+    let skill_file = dir.join("SKILL.md");
+    if skill_file.is_file() {
+        if let Some(info) = read_skill_info(&skill_file) {
+            out.push(info);
+        }
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_skills(&path, out, depth + 1);
+        }
+    }
+}
+
+fn read_skill_info(path: &Path) -> Option<AgentSkillInfo> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_SKILL_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.iter().any(|b| *b == 0) {
+        return None;
+    }
+    let content = String::from_utf8_lossy(&buf).to_string();
+    let name = content
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("# ").map(str::trim))
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            path.parent()
+                .and_then(Path::file_name)
+                .map(|s| s.to_string_lossy().to_string())
+        })
+        .unwrap_or_else(|| "Skill".to_string());
+    let description = content
+        .lines()
+        .filter(|line| {
+            let t = line.trim();
+            !t.is_empty() && !t.starts_with('#') && !t.starts_with("---")
+        })
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let id = path
+        .parent()
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace(['/', '\\', ' ', ':'], "_");
+    Some(AgentSkillInfo {
+        id,
+        name,
+        path: path.to_string_lossy().to_string(),
+        description,
+        enabled: true,
+    })
+}
+
+fn skill_context_for(messages: &[ChatMessage], settings: &AgentSettings) -> String {
+    let query = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.to_lowercase())
+        .unwrap_or_default();
+    if query.trim().is_empty() {
+        return String::new();
+    }
+    let skills = scan_skills(settings);
+    let mut scored: Vec<(usize, AgentSkillInfo)> = skills
+        .into_iter()
+        .map(|skill| {
+            let hay = format!("{} {}", skill.name, skill.description).to_lowercase();
+            let score = query
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.chars().count() >= 3)
+                .filter(|w| hay.contains(*w))
+                .count();
+            (score, skill)
+        })
+        .filter(|(score, _)| *score > 0)
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut blocks = Vec::new();
+    for (_, skill) in scored.into_iter().take(3) {
+        if let Ok(content) = fs::read_to_string(&skill.path) {
+            blocks.push(format!(
+                "Skill: {}\nPath: {}\n{}",
+                skill.name,
+                skill.path,
+                content.chars().take(6000).collect::<String>()
+            ));
+        }
+    }
+    if blocks.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n以下是根据用户问题自动匹配到的本地 Skill，请遵守其中流程和约束：\n{}",
+            blocks.join("\n\n---\n\n")
+        )
+    }
+}
+
+fn mcp_context_for(settings: &AgentSettings) -> String {
+    let servers = settings
+        .mcp_servers
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| {
+            format!(
+                "- id: {}, name: {}, command: {}",
+                s.id,
+                s.name,
+                mcp_server_command_string(s)
+            )
+        })
+        .collect::<Vec<_>>();
+    if servers.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n已配置 MCP servers。需要调用 MCP 工具时，先使用 mcp_call，并填入 server_id 与 tool_name；如果不确定工具名，可说明需要用户到设置页刷新 tools。\n{}",
+            servers.join("\n")
+        )
+    }
+}
+
+fn mcp_server_command_string(server: &AgentMcpServerConfig) -> String {
+    std::iter::once(server.command.as_str())
+        .chain(server.args.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn spawn_mcp_server(server: &AgentMcpServerConfig) -> Result<std::process::Child, String> {
+    let command_line = mcp_server_command_string(server);
+    if let Some(reason) = blocked_command_reason(&command_line) {
+        return Err(reason);
+    }
+    let mut cmd = Command::new(&server.command);
+    cmd.args(&server.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        )
+        .env("HOME", std::env::var("HOME").unwrap_or_default())
+        .env(
+            "LANG",
+            std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".to_string()),
+        )
+        .envs(server.env.iter());
+    if let Some(cwd) = server.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
+        cmd.current_dir(cwd);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("启动 MCP server 失败: {}", e))
+}
+
+fn mcp_initialize_messages(method: &str, params: Value) -> Vec<Value> {
+    vec![
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "AI Go", "version": "1.5.5" }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": method,
+            "params": params
+        }),
+    ]
+}
+
+fn mcp_exchange(
+    server: &AgentMcpServerConfig,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let mut child = spawn_mcp_server(server)?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "MCP stdin 不可用".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "MCP stdout 不可用".to_string())?;
+    for msg in mcp_initialize_messages(method, params) {
+        let line =
+            serde_json::to_string(&msg).map_err(|e| format!("序列化 MCP 请求失败: {}", e))?;
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|_| stdin.write_all(b"\n"))
+            .map_err(|e| format!("写入 MCP 请求失败: {}", e))?;
+    }
+    drop(stdin);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
+                continue;
+            };
+            if value.get("id").and_then(Value::as_i64) == Some(2) {
+                let _ = tx.send(value);
+                return;
+            }
+        }
+    });
+
+    let response = rx
+        .recv_timeout(Duration::from_secs(MCP_TIMEOUT_SECS))
+        .map_err(|_| "MCP server 响应超时".to_string());
+    let _ = child.kill();
+    let _ = child.wait();
+    let response = response?;
+    if let Some(error) = response.get("error") {
+        return Err(format!("MCP error: {}", error));
+    }
+    Ok(response
+        .get("result")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({})))
+}
+
+fn mcp_list_tools(server: &AgentMcpServerConfig) -> Result<Vec<AgentMcpToolInfo>, String> {
+    let result = mcp_exchange(server, "tools/list", serde_json::json!({}))?;
+    let tools = result
+        .get("tools")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(tools
+        .into_iter()
+        .filter_map(|tool| {
+            let name = tool.get("name")?.as_str()?.to_string();
+            Some(AgentMcpToolInfo {
+                server_id: server.id.clone(),
+                name,
+                description: tool
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                input_schema: tool
+                    .get("inputSchema")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({})),
+            })
+        })
+        .collect())
+}
+
+fn mcp_call_tool(
+    server: &AgentMcpServerConfig,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<Value, String> {
+    mcp_exchange(
+        server,
+        "tools/call",
+        serde_json::json!({
+            "name": tool_name,
+            "arguments": arguments
+        }),
+    )
+}
+
+fn truncate_string(s: &mut String, max_bytes: usize) -> bool {
+    if s.len() <= max_bytes {
+        return false;
+    }
+    s.truncate(max_bytes);
+    while !s.is_char_boundary(s.len()) {
+        s.pop();
+    }
+    s.push_str("\n...[truncated]");
+    true
+}
+
+fn split_command_line(command: &str) -> Result<Vec<String>, String> {
+    if command
+        .chars()
+        .any(|c| matches!(c, '|' | '&' | ';' | '<' | '>' | '`'))
+    {
+        return Err("暂不支持 shell 管道、重定向或多命令；请拆成单个命令".to_string());
+    }
+
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in command.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !cur.is_empty() {
+                args.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if quote.is_some() {
+        return Err("命令引号未闭合".to_string());
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    Ok(args)
+}
+
+fn blocked_command_reason(command: &str) -> Option<String> {
+    let lower = command.trim().to_lowercase();
+    if lower.is_empty() {
+        return Some("命令为空".to_string());
+    }
+    if lower.contains("rm -rf")
+        || lower.contains("rm -fr")
+        || lower.starts_with("sudo ")
+        || lower == "sudo"
+        || lower.starts_with("su ")
+        || lower == "su"
+        || lower.starts_with("mkfs")
+        || lower.starts_with("dd ")
+        || lower.starts_with("shutdown")
+        || lower.starts_with("reboot")
+        || lower.starts_with("poweroff")
+        || lower.starts_with("kill -9")
+        || lower.starts_with("pkill")
+    {
+        return Some("命令命中高风险拦截规则，请手动在终端执行".to_string());
+    }
+    None
+}
+
+fn agent_tool_prompt() -> &'static str {
+    r#"你在 AI Go 的本地智能体模式中工作。你可以请求本地工具，但不能假装已经执行。
+
+可用工具：
+- list_dir: {"path": "/absolute/path"}
+- read_file: {"path": "/absolute/path", "max_bytes": 262144}
+- write_file: {"path": "/absolute/path", "content": "..."}
+- run_command: {"command": "cargo check", "cwd": "/absolute/path", "timeout_secs": 20}
+- mcp_call: {"server_id": "server-id", "tool_name": "toolName", "arguments": {"key": "value"}}
+
+当你需要工具时，只输出一个 JSON 对象，不要加 markdown，不要加解释：
+{"aigo_tool_call":{"tool":"read_file","args":{"path":"/absolute/path"},"reason":"为什么需要读取"}}
+
+拿到工具结果后，继续正常回答用户。不要请求破坏性命令；命令应尽量是单个可执行程序加参数，不使用 shell 管道/重定向。"#
+}
+
+fn build_agent_messages(messages: Vec<ChatMessage>, system: Option<String>) -> Vec<ChatMessage> {
+    let settings = load_settings_inner();
+    let skill_context = skill_context_for(&messages, &settings);
+    let mcp_context = mcp_context_for(&settings);
+    let mut out = Vec::with_capacity(messages.len() + 1);
+    let agent_prompt = format!("{}{}{}", agent_tool_prompt(), skill_context, mcp_context);
+    let system = match system {
+        Some(s) if !s.trim().is_empty() => format!("{}\n\n{}", s.trim(), agent_prompt),
+        _ => agent_prompt,
+    };
+    out.push(ChatMessage {
+        role: "system".to_string(),
+        content: system,
+    });
+    out.extend(messages);
+    out
+}
+
+fn parse_tool_request(reply: &str) -> Option<AgentToolRequest> {
+    let trimmed = reply.trim();
+    let candidates = if trimmed.starts_with('{') {
+        vec![trimmed.to_string()]
+    } else {
+        extract_json_objects(trimmed)
+    };
+
+    for candidate in candidates {
+        let Ok(value) = serde_json::from_str::<Value>(&candidate) else {
+            continue;
+        };
+        let call = value.get("aigo_tool_call").unwrap_or(&value);
+        let tool = call.get("tool").and_then(Value::as_str)?.trim().to_string();
+        let args = call
+            .get("args")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let reason = call
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        if matches!(
+            tool.as_str(),
+            "list_dir" | "read_file" | "write_file" | "run_command" | "mcp_call"
+        ) {
+            return Some(AgentToolRequest { tool, args, reason });
+        }
+    }
+    None
+}
+
+fn extract_json_objects(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start = None;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+
+    for (idx, ch) in text.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+        } else if ch == '{' {
+            if depth == 0 {
+                start = Some(idx);
+            }
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                if let Some(s) = start.take() {
+                    out.push(text[s..=idx].to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[command]
+pub async fn agent_run_turn(
+    messages: Vec<ChatMessage>,
+    system: Option<String>,
+    profile: Option<String>,
+    sid: String,
+    channel: Channel<AgentStreamEvent>,
+) -> Result<AgentReply, String> {
+    let flag = Arc::new(AtomicBool::new(false));
+    AGENT_CANCEL
+        .lock()
+        .unwrap()
+        .insert(sid.clone(), flag.clone());
+    let cleanup_sid = sid.clone();
+
+    let result = tokio::task::spawn_blocking(move || {
+        let msgs = build_agent_messages(messages, system);
+        let mut on_update = |u: ai::StreamUpdate| {
+            let ev = match u {
+                ai::StreamUpdate::Start(profile_id) => AgentStreamEvent::Start { profile_id },
+                ai::StreamUpdate::Delta(text) => AgentStreamEvent::Delta { text },
+                ai::StreamUpdate::Reasoning(text) => AgentStreamEvent::Reasoning { text },
+            };
+            let _ = channel.send(ev);
+        };
+        let should_stop = || flag.load(Ordering::Relaxed);
+        let (reply, profile_id) =
+            ai::chat_stream(&msgs, profile.as_deref(), &mut on_update, &should_stop)
+                .map_err(|e| e.to_string())?;
+        let tool_request = parse_tool_request(&reply);
+        if let Some(request) = tool_request.clone() {
+            let settings = load_settings_inner();
+            if let Ok(decision) = assess_request(&request, &settings) {
+                let _ = channel.send(AgentStreamEvent::ToolRequest { request, decision });
+            }
+        }
+        Ok(AgentReply {
+            reply,
+            profile_id,
+            tool_request,
+        })
+    })
+    .await;
+
+    AGENT_CANCEL.lock().unwrap().remove(&cleanup_sid);
+    result.map_err(|e| e.to_string())?
+}
+
+#[command]
+pub fn agent_stop_stream(sid: String) -> Result<(), String> {
+    if let Some(flag) = AGENT_CANCEL.lock().unwrap().get(&sid) {
+        flag.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+#[command]
+pub fn agent_max_tool_rounds() -> u8 {
+    MAX_TOOL_ROUNDS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tool_request_from_wrapped_json() {
+        let reply = r#"{"aigo_tool_call":{"tool":"read_file","args":{"path":"/tmp/a.txt"},"reason":"need context"}}"#;
+        let req = parse_tool_request(reply).expect("tool request");
+        assert_eq!(req.tool, "read_file");
+        assert_eq!(
+            req.args.get("path").and_then(Value::as_str),
+            Some("/tmp/a.txt")
+        );
+        assert_eq!(req.reason.as_deref(), Some("need context"));
+    }
+
+    #[test]
+    fn parses_tool_request_from_text_with_json() {
+        let reply = r#"I need this:
+{"aigo_tool_call":{"tool":"run_command","args":{"command":"cargo check","cwd":"/tmp"}}}"#;
+        let req = parse_tool_request(reply).expect("tool request");
+        assert_eq!(req.tool, "run_command");
+        assert_eq!(
+            req.args.get("command").and_then(Value::as_str),
+            Some("cargo check")
+        );
+    }
+
+    #[test]
+    fn parses_mcp_tool_request() {
+        let reply = r#"{"aigo_tool_call":{"tool":"mcp_call","args":{"server_id":"github","tool_name":"list_issues","arguments":{"state":"open"}}}}"#;
+        let req = parse_tool_request(reply).expect("mcp tool request");
+        assert_eq!(req.tool, "mcp_call");
+        assert_eq!(
+            req.args.get("server_id").and_then(Value::as_str),
+            Some("github")
+        );
+        assert_eq!(
+            req.args.get("tool_name").and_then(Value::as_str),
+            Some("list_issues")
+        );
+    }
+
+    #[test]
+    fn splits_quoted_command_line_without_shell_features() {
+        let parts = split_command_line(r#"cargo test "agent tools" -- --nocapture"#).unwrap();
+        assert_eq!(
+            parts,
+            vec!["cargo", "test", "agent tools", "--", "--nocapture"]
+        );
+        assert!(split_command_line("cargo check && rm file").is_err());
+    }
+
+    #[test]
+    fn blocks_high_risk_commands() {
+        assert!(blocked_command_reason("rm -rf /tmp/a").is_some());
+        assert!(blocked_command_reason("sudo whoami").is_some());
+        assert!(blocked_command_reason("cargo check").is_none());
+    }
+}
