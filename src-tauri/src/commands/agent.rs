@@ -1523,9 +1523,9 @@ mod tests {
 
     #[test]
     fn match_tokens_handles_cjk_and_ascii() {
-        let tokens = match_tokens("查一下 NovaEmu 数据库连接");
+        let tokens = match_tokens("查一下 MyApp 数据库连接");
         // ASCII 词小写后整体成 token
-        assert!(tokens.iter().any(|t| t == "novaemu"));
+        assert!(tokens.iter().any(|t| t == "myapp"));
         // CJK 走相邻二元组，能匹配到“数据库”里的片段
         assert!(tokens.iter().any(|t| t == "数据"));
         assert!(tokens.iter().any(|t| t == "据库"));
