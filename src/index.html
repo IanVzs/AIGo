@@ -80,6 +80,8 @@
         flex-direction: column;
         overflow: hidden;
         min-width: 0;
+        /* iframe 淡入前的深色背板：露出的也是主题色，不是白 */
+        background: var(--bg-primary);
       }
       .page {
         flex: 1;
@@ -91,7 +93,13 @@
         width: 100%;
         height: 100%;
         border: none;
+        background: var(--bg-primary);
+        /* WebKit 会在子文档首帧前给 iframe 合成层刷白底。先隐藏，待其加载(已 themed)后再淡入，
+           隐藏期间露出的是 .content 深色背板，从根本上消除“先白后黑”。 */
+        opacity: 0;
+        transition: opacity 0.18s ease;
       }
+      .page iframe.loaded { opacity: 1; }
 
       body[data-theme="dark"] .sidebar {
         background: var(--bg-secondary);
@@ -99,6 +107,17 @@
     </style>
   </head>
   <body data-theme="light">
+    <script>
+      /* 主题预置：顶层窗口直接读 localStorage；首帧前同步套用，避免先白屏再切。内联以确保渲染前执行。 */
+      (function () {
+        function valid(v) { return (v === 'dark' || v === 'light') ? v : null; }
+        var t = null;
+        try { t = valid(localStorage.getItem('theme')); } catch (e) {}
+        if (!t) t = 'light';
+        document.documentElement.setAttribute('data-theme', t);
+        document.body.setAttribute('data-theme', t);
+      })();
+    </script>
     <div class="app-root">
       <!-- 应用自绘标题栏挂载点（高度由 css/titlebar.css 控制） -->
       <div id="titlebar"></div>
@@ -136,16 +155,16 @@
 
         <main class="content">
           <div id="chat" class="page active">
-            <iframe src="chat.html" frameborder="0" id="chat-iframe"></iframe>
+            <iframe data-src="chat.html" frameborder="0" id="chat-iframe"></iframe>
           </div>
           <div id="db" class="page">
-            <iframe src="db.html" frameborder="0" id="db-iframe"></iframe>
+            <iframe data-src="db.html" frameborder="0" id="db-iframe"></iframe>
           </div>
           <div id="tools" class="page">
-            <iframe src="tools.html" frameborder="0" id="tools-iframe"></iframe>
+            <iframe data-src="tools.html" frameborder="0" id="tools-iframe"></iframe>
           </div>
           <div id="settings" class="page">
-            <iframe src="settings.html" frameborder="0" id="settings-iframe"></iframe>
+            <iframe data-src="settings.html" frameborder="0" id="settings-iframe"></iframe>
           </div>
         </main>
       </div>
@@ -168,14 +187,18 @@
       let currentTab = 'chat';
 
       document.addEventListener('DOMContentLoaded', function() {
-        AigoTitlebar.mount('titlebar');
+        /* 标题栏 / resize 热区是非关键 UI，包 try 确保即使挂载失败也不挡住下面的 iframe 加载 */
+        try { AigoTitlebar.mount('titlebar'); } catch (e) {}
         /* 仅在非 macOS 平台挂载自绘 resize 热区；macOS 使用原生装饰 */
-        if (!/Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '')) {
-          AigoResizeHandles.mount('window-resize-handles');
-        }
+        try {
+          if (!/Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '')) {
+            AigoResizeHandles.mount('window-resize-handles');
+          }
+        } catch (e) {}
         loadTheme();
         loadFonts();
         initIframeCommunication();
+        loadIframes();
         initHoverNavigation();
       });
 
@@ -214,11 +237,25 @@
         currentFonts = ThemeManager.getStoredFonts();
         ThemeManager.applyFonts(currentFonts.fontSans, currentFonts.fontMono);
       }
+      // 用当前主题把各 iframe 的 data-src 拼成带 ?theme= 的真实 src 再加载，
+      // 让子页在首帧前就能同步读到主题（iframe 内 localStorage 可能被隔离），避免先白后黑。
+      function loadIframes() {
+        var theme = currentTheme || 'light';
+        Object.values(iframes).forEach(function (iframe) {
+          if (iframe && !iframe.getAttribute('src') && iframe.dataset && iframe.dataset.src) {
+            var sep = iframe.dataset.src.indexOf('?') === -1 ? '?' : '&';
+            iframe.src = iframe.dataset.src + sep + 'theme=' + theme;
+            /* 兜底：万一 onload 未触发，1.5s 后也强制显示，避免内容永久隐藏 */
+            setTimeout(function () { iframe.classList.add('loaded'); }, 1500);
+          }
+        });
+      }
 
       function initIframeCommunication() {
         Object.values(iframes).forEach(iframe => {
           if (iframe) {
             iframe.onload = function() {
+              iframe.classList.add('loaded');
               sendThemeToIframe(iframe.id.replace('-iframe', ''));
             };
           }

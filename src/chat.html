@@ -1297,6 +1297,27 @@
   </head>
 
   <body>
+    <script>
+      /* 主题预置：父窗口把主题写进本页 ?theme=（最可靠，不受 iframe localStorage 隔离 / 跨框架访问限制影响），
+         再依次回退父窗口 data-theme、父/自身 localStorage。内联以确保首帧前执行。 */
+      (function () {
+        function valid(v) { return (v === 'dark' || v === 'light') ? v : null; }
+        var t = null;
+        try { t = valid(new URLSearchParams(location.search).get('theme')); } catch (e) {}
+        if (!t) {
+          try {
+            if (window.parent && window.parent !== window) {
+              try { t = valid(window.parent.document.documentElement.getAttribute('data-theme')); } catch (e) {}
+              if (!t) { try { t = valid(window.parent.localStorage.getItem('theme')); } catch (e) {} }
+            }
+          } catch (e) {}
+        }
+        if (!t) { try { t = valid(localStorage.getItem('theme')); } catch (e) {} }
+        if (!t) t = 'light';
+        document.documentElement.setAttribute('data-theme', t);
+        document.body.setAttribute('data-theme', t);
+      })();
+    </script>
     <div class="layout">
       <!-- ===== 会话侧栏 ===== -->
       <aside class="conv-sidebar" id="convSidebar">

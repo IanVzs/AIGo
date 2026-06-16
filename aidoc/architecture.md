@@ -36,6 +36,23 @@ src/*.html + src/js/*
 
 前端没有构建链。JS 是浏览器原生脚本，调用后端走 `window.__TAURI__.core.invoke`；流式 AI 走 Tauri `Channel`。
 
+## 主题与启动防闪烁
+
+主题用 `data-theme`（`light` | `dark`）驱动，深色变量定义在 `src/shared.css` 的通用选择器 `[data-theme="dark"]` 上，挂到 `<html>` 或 `<body>` 都能级联生效。运行时切换由「设置页 → 父窗口 → 各 iframe」的 postMessage 同步（见 `theme-manager.js` 的 `initIframePage`）。
+
+启动时若等 JS 跑完再上色，暗色下会先白屏再切换。防闪烁分三层，缺一不可：
+
+1. **每个页面 `<body>` 开头内联预置脚本**：首帧前同步把 `data-theme` 写到 `documentElement` 和 `body`。必须内联、必须在渲染前；外链脚本或 `DOMContentLoaded` 都太晚。
+2. **父窗口经 iframe URL 下发主题**：`index.html` 的 iframe 用 `data-src` 占位，`loadIframes()` 在确定主题后把 `src` 拼成 `xxx.html?theme=dark` 再加载；iframe 预置脚本**优先读 `location.search` 的 `?theme=`**。这是唯一可靠的同步通道（原因见下）。
+3. **iframe 隐藏到加载完成再淡入**：`.page iframe` 初始 `opacity:0`，`onload`（此时已 themed）后加 `.loaded` 淡入；背后垫 `.content` 深色背板（外加 `html`、`.page iframe` 的主题底色兜底），并有 1.5s 兜底强制显示，避免内容永久隐藏。
+
+### 踩过的坑（别再走一遍）
+
+- **iframe 的 `localStorage` 在 WebKitGTK 里与顶层隔离**：子页 `localStorage.getItem('theme')` 取到 null → 回退浅色 → 白。不能让 iframe 自己读 localStorage 定主题。
+- **跨框架 DOM 访问也读不到**：`window.parent.document…` 在这套 WebView 下被挡。→ 最终用 iframe 自己的 URL（`?theme=`）传主题，URL 是 100% 同步可读的。
+- **真正的白底是 WebKit 给 iframe 合成层刷的**：在子文档画第一帧之前，iframe 的 compositing layer 是白的；这层在文档 CSS/JS 生效之前出现，**在 iframe 内部怎么改都够不着**（顶层外壳不是 iframe，所以它不白）。只能在父窗口把 iframe 藏起来、垫深色背板、加载完再淡入。
+- 一句话结论：**iframe 的启动主题 / 白闪，修在父窗口，别修在 iframe 文档内部。**
+
 ## Rust 后端结构
 
 入口：

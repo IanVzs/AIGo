@@ -121,6 +121,8 @@
 
 html {
   -webkit-text-size-adjust: 100%;
+  /* 跟随 data-theme 的根背景：首帧/iframe 加载间隙也不露白底 */
+  background-color: var(--bg-primary);
 }
 
 body {
