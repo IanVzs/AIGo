@@ -2,13 +2,8 @@
 
 use crate::ai::{self, ChatMessage, LLMProfile};
 use crate::ai_metrics;
-use once_cell::sync::Lazy;
 use serde::Serialize;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use tauri::command;
-use tauri::ipc::Channel;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MaskedProfile {
@@ -218,79 +213,6 @@ pub async fn ai_chat_messages(
     .map(|(reply, profile_id)| ChatReply { reply, profile_id })
 }
 
-/// 进行中的流式请求的取消标志位，按前端传入的 sid 索引。
-static STREAM_CANCEL: Lazy<Mutex<HashMap<String, Arc<AtomicBool>>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
-
-fn cancel_map() -> std::sync::MutexGuard<'static, HashMap<String, Arc<AtomicBool>>> {
-    STREAM_CANCEL.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-/// 推送给前端的流式事件。
-#[derive(Clone, Serialize)]
-#[serde(tag = "event", content = "data", rename_all = "lowercase")]
-pub enum StreamEvent {
-    /// 开始尝试某个模型（前端据此清空当前缓冲）
-    Start { profile_id: String },
-    /// 新增正文文本片段
-    Delta { text: String },
-    /// 新增推理 / 思考过程片段
-    Reasoning { text: String },
-}
-
-/// 流式多轮对话：文本片段通过 channel 实时推送，最终完整回复作为返回值。
-/// sid 用于配合 stop_ai_stream 中断本次生成。
-#[command]
-pub async fn ai_chat_stream(
-    messages: Vec<ChatMessage>,
-    system: Option<String>,
-    profile: Option<String>,
-    sid: String,
-    channel: Channel<StreamEvent>,
-) -> Result<ChatReply, String> {
-    let flag = Arc::new(AtomicBool::new(false));
-    cancel_map().insert(sid.clone(), flag.clone());
-
-    let cleanup_sid = sid.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        let mut msgs: Vec<ChatMessage> = Vec::with_capacity(messages.len() + 1);
-        if let Some(sys) = system.as_deref() {
-            if !sys.trim().is_empty() {
-                msgs.push(ChatMessage {
-                    role: "system".to_string(),
-                    content: sys.to_string(),
-                });
-            }
-        }
-        msgs.extend(messages);
-
-        let mut on_update = |u: ai::StreamUpdate| {
-            let ev = match u {
-                ai::StreamUpdate::Start(profile_id) => StreamEvent::Start { profile_id },
-                ai::StreamUpdate::Delta(text) => StreamEvent::Delta { text },
-                ai::StreamUpdate::Reasoning(text) => StreamEvent::Reasoning { text },
-            };
-            let _ = channel.send(ev);
-        };
-        let should_stop = || flag.load(Ordering::Relaxed);
-
-        ai::chat_stream(&msgs, profile.as_deref(), &mut on_update, &should_stop)
-            .map_err(|e| e.to_string())
-    })
-    .await;
-
-    cancel_map().remove(&cleanup_sid);
-
-    result
-        .map_err(|e| e.to_string())?
-        .map(|(reply, profile_id)| ChatReply { reply, profile_id })
-}
-
-/// 请求中断某个进行中的流式生成（保留已生成内容）。
-#[command]
-pub fn stop_ai_stream(sid: String) -> Result<(), String> {
-    if let Some(flag) = cancel_map().get(&sid) {
-        flag.store(true, Ordering::Relaxed);
-    }
-    Ok(())
-}
+// 历史的 ai_chat_stream / stop_ai_stream 流式命令已下线：Chat 现在统一走
+// commands::agent::agent_run_turn（含工具循环），其取消由 agent_stop_stream 负责。
+// 非 Channel 环境下回退到非流式的 ai_chat_messages。

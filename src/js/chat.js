@@ -1761,15 +1761,16 @@ function buildAgentToolBlock(request, decision, opts = {}) {
     setStatus(result && result.ok ? 'done' : 'error', result && result.ok ? '工具执行完成' : '工具执行失败');
   }
 
-  function waitForApproval() {
+  function waitForApproval(actionPairs) {
     actions.innerHTML = '';
+    const pairs = actionPairs || [
+      ['allow', '执行一次'],
+      ['session', '本次信任'],
+      ['permanent', '永久信任'],
+      ['deny', '拒绝']
+    ];
     return new Promise(resolve => {
-      [
-        ['allow', '执行一次'],
-        ['session', '本次信任'],
-        ['permanent', '永久信任'],
-        ['deny', '拒绝']
-      ].forEach(pair => {
+      pairs.forEach(pair => {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'agent-tool-btn ' + pair[0];
@@ -1797,7 +1798,9 @@ function formatToolResultForModel(request, result) {
 
 async function executeAgentToolWithPolicy(invoke, request, decision, sessionId, aiEl, toolCalls) {
   const trustKey = (decision && decision.trust_key) || '';
-  const sessionTrusted = trustKey && agentTrustSet(sessionId).has(trustKey);
+  // “本次信任”仅在 session_trust_first 模式下生效；其余模式每次都需确认。
+  const sessionTrustAllowed = !!(decision && decision.session_trust_allowed);
+  const sessionTrusted = sessionTrustAllowed && trustKey && agentTrustSet(sessionId).has(trustKey);
   let action = null;
 
   const view = buildAgentToolBlock(request, decision, { status: 'pending' });
@@ -1817,14 +1820,17 @@ async function executeAgentToolWithPolicy(invoke, request, decision, sessionId, 
     view.setStatus('running', '已按信任策略自动执行…');
   } else {
     view.setStatus('pending', '等待确认：' + agentToolSummary(request, decision));
-    action = await view.waitForApproval();
+    const approvalActions = sessionTrustAllowed
+      ? [['allow', '执行一次'], ['session', '本次信任'], ['permanent', '永久信任'], ['deny', '拒绝']]
+      : [['allow', '执行一次'], ['permanent', '永久信任'], ['deny', '拒绝']];
+    action = await view.waitForApproval(approvalActions);
     if (action === 'deny') {
       const result = { ok: false, output: '', error: '用户拒绝执行该工具调用', truncated: false, meta: {} };
       view.setResult(result);
       toolCalls.push({ request, decision, result, status: 'denied' });
       return result;
     }
-    if (action === 'session' && trustKey) agentTrustSet(sessionId).add(trustKey);
+    if (action === 'session' && sessionTrustAllowed && trustKey) agentTrustSet(sessionId).add(trustKey);
     view.setStatus('running', '工具执行中…');
   }
 
@@ -1970,9 +1976,7 @@ async function runAssistantTurn(session, lastUserOverride) {
     stop: () => {
       simulateAbort = true;
       if (currentStreamId && invoke) {
-        try { invoke('agent_stop_stream', { sid: currentStreamId }); } catch (e) {
-          try { invoke('stop_ai_stream', { sid: currentStreamId }); } catch (_) {}
-        }
+        try { invoke('agent_stop_stream', { sid: currentStreamId }); } catch (_) {}
       }
     }
   };

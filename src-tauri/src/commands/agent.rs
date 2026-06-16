@@ -23,8 +23,10 @@ const MAX_COMMAND_OUTPUT_BYTES: usize = 96 * 1024;
 const MAX_SKILL_BYTES: usize = 48 * 1024;
 const MAX_LIST_ENTRIES: usize = 200;
 const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 20;
-const MAX_TOOL_ROUNDS: u8 = 6;
 const MCP_TIMEOUT_SECS: u64 = 30;
+/// 工具结果回喂时的标记，需与前端 formatToolResultForModel 保持一致，
+/// 用于 Skill 匹配跳过工具结果、回退到真正的用户问题。
+const TOOL_RESULT_MARKER: &str = "[AI Go 工具执行结果]";
 
 static AGENT_CANCEL: Lazy<Mutex<HashMap<String, Arc<AtomicBool>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
@@ -92,7 +94,6 @@ pub struct AgentSkillInfo {
     pub name: String,
     pub path: String,
     pub description: String,
-    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -129,6 +130,8 @@ pub struct AgentPolicyDecision {
     pub reason: String,
     pub summary: String,
     pub trust_key: String,
+    /// 仅在 session_trust_first 模式为 true：前端的“本次信任”才会在本会话内自动放行同一目标。
+    pub session_trust_allowed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -358,6 +361,10 @@ fn assess_request(
     let tool = request.tool.as_str();
     let summary = summarize_request(request);
     let trust_key = trust_key_for(request);
+    let permanent = trust_matches(tool, &trust_key, settings);
+    // “本次信任”只在 session_trust_first 模式下自动放行后续同目标调用；其余模式每次都需确认。
+    let session_trust_allowed =
+        matches!(settings.approval_mode, AgentApprovalMode::SessionTrustFirst);
     let mut decision = AgentPolicyDecision {
         allowed: false,
         needs_approval: true,
@@ -366,6 +373,7 @@ fn assess_request(
         reason: "需要确认后执行".to_string(),
         summary,
         trust_key: trust_key.clone(),
+        session_trust_allowed,
     };
 
     match tool {
@@ -374,10 +382,10 @@ fn assess_request(
                 string_arg(&request.args, "path").ok_or_else(|| "缺少 path 参数".to_string())?;
             ensure_path_allowed(&path, settings, false)?;
             decision.risk_level = "low".to_string();
-            decision.needs_approval =
-                matches!(settings.approval_mode, AgentApprovalMode::AlwaysConfirm);
-            decision.allowed =
-                !decision.needs_approval || trust_matches(tool, &trust_key, settings);
+            // 仅 always_confirm 模式要求读取前确认；永久信任始终放行。
+            let confirm_reads = matches!(settings.approval_mode, AgentApprovalMode::AlwaysConfirm);
+            decision.needs_approval = confirm_reads && !permanent;
+            decision.allowed = !decision.needs_approval;
             decision.reason = if decision.allowed {
                 "读取类工具已按当前策略允许".to_string()
             } else {
@@ -389,9 +397,9 @@ fn assess_request(
                 string_arg(&request.args, "path").ok_or_else(|| "缺少 path 参数".to_string())?;
             ensure_path_allowed(&path, settings, true)?;
             decision.risk_level = "high".to_string();
-            decision.allowed = trust_matches(tool, &trust_key, settings);
-            decision.needs_approval = !decision.allowed;
-            decision.reason = if decision.allowed {
+            decision.allowed = permanent;
+            decision.needs_approval = !permanent;
+            decision.reason = if permanent {
                 "已匹配永久信任规则".to_string()
             } else {
                 "写入文件需要用户确认".to_string()
@@ -410,9 +418,9 @@ fn assess_request(
                 return Ok(decision);
             }
             decision.risk_level = "high".to_string();
-            decision.allowed = trust_matches(tool, &trust_key, settings);
-            decision.needs_approval = !decision.allowed;
-            decision.reason = if decision.allowed {
+            decision.allowed = permanent;
+            decision.needs_approval = !permanent;
+            decision.reason = if permanent {
                 "已匹配永久信任规则".to_string()
             } else {
                 "执行命令需要用户确认".to_string()
@@ -431,9 +439,9 @@ fn assess_request(
                 return Err("MCP server 不存在或未启用".to_string());
             }
             decision.risk_level = "high".to_string();
-            decision.allowed = trust_matches(tool, &trust_key, settings);
-            decision.needs_approval = !decision.allowed;
-            decision.reason = if decision.allowed {
+            decision.allowed = permanent;
+            decision.needs_approval = !permanent;
+            decision.reason = if permanent {
                 "已匹配永久信任规则".to_string()
             } else {
                 format!("调用 MCP 工具 {} 需要用户确认", tool_name)
@@ -458,6 +466,15 @@ fn string_arg(args: &Value, key: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+/// 读取字符串参数但保留原样空白（不 trim、不丢空串）。用于 write_file 的 content：
+/// 文件内容的首尾空白、末尾换行必须原样写入，不能像普通参数那样被裁剪。
+fn raw_string_arg(args: &Value, key: &str) -> String {
+    args.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn usize_arg(args: &Value, key: &str, default: usize, max: usize) -> usize {
@@ -642,7 +659,7 @@ fn tool_read_file(request: &AgentToolRequest) -> Result<AgentToolResult, String>
 fn tool_write_file(request: &AgentToolRequest) -> Result<AgentToolResult, String> {
     let settings = load_settings_inner();
     let path = string_arg(&request.args, "path").ok_or_else(|| "缺少 path 参数".to_string())?;
-    let content = string_arg(&request.args, "content").unwrap_or_default();
+    let content = raw_string_arg(&request.args, "content");
     if content.len() > MAX_WRITE_BYTES {
         return Err(format!("写入内容超过 {} bytes 限制", MAX_WRITE_BYTES));
     }
@@ -706,44 +723,59 @@ fn tool_run_command(request: &AgentToolRequest) -> Result<AgentToolResult, Strin
         .spawn()
         .map_err(|e| format!("启动命令失败: {}", e))?;
 
+    // 并发抽干 stdout/stderr：子进程写满管道缓冲（Linux 约 64KB）后会阻塞在 write，
+    // 若主线程只在等待循环里 sleep 而不读管道，二者会互相死锁直到超时。用读取线程规避。
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut timed_out = false;
-    loop {
+    let status = loop {
         match child
             .try_wait()
             .map_err(|e| format!("等待命令失败: {}", e))?
         {
-            Some(_) => break,
+            Some(status) => break status,
             None if std::time::Instant::now() >= deadline => {
                 timed_out = true;
                 let _ = child.kill();
-                break;
+                break child.wait().map_err(|e| format!("等待命令失败: {}", e))?;
             }
             None => std::thread::sleep(Duration::from_millis(80)),
         }
-    }
+    };
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("收集命令输出失败: {}", e))?;
-    let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let stdout_buf = stdout_reader.join().unwrap_or_default();
+    let stderr_buf = stderr_reader.join().unwrap_or_default();
+    let mut stdout = String::from_utf8_lossy(&stdout_buf).to_string();
+    let mut stderr = String::from_utf8_lossy(&stderr_buf).to_string();
     let truncated = truncate_string(&mut stdout, MAX_COMMAND_OUTPUT_BYTES)
         || truncate_string(&mut stderr, MAX_COMMAND_OUTPUT_BYTES / 2);
-    let exit_code = output
-        .status
-        .code()
-        .unwrap_or(if timed_out { 124 } else { -1 });
+    let exit_code = status.code().unwrap_or(if timed_out { 124 } else { -1 });
 
     Ok(AgentToolResult {
-        ok: output.status.success() && !timed_out,
+        ok: status.success() && !timed_out,
         output: format!(
             "exit_code: {}\ntimed_out: {}\n\nstdout:\n{}\n\nstderr:\n{}",
             exit_code, timed_out, stdout, stderr
         ),
         error: if timed_out {
             Some("命令超时，已终止".to_string())
-        } else if output.status.success() {
+        } else if status.success() {
             None
         } else {
             Some(format!("命令退出码 {}", exit_code))
@@ -864,18 +896,67 @@ fn read_skill_info(path: &Path) -> Option<AgentSkillInfo> {
         name,
         path: path.to_string_lossy().to_string(),
         description,
-        enabled: true,
     })
 }
 
+/// 把查询切成匹配用 token：ASCII 字母数字词（≥3 字符）+ 非 ASCII 文字（CJK 等）的相邻二元组
+/// （单字时退化为一元组）。CJK 没有空格分词，整段当一个词几乎匹配不到，逐字又噪声过大，
+/// 二元组兼顾召回与精度。
+fn match_tokens(text: &str) -> Vec<String> {
+    fn flush_ascii(ascii: &mut String, tokens: &mut Vec<String>) {
+        if ascii.chars().count() >= 3 {
+            tokens.push(std::mem::take(ascii));
+        } else {
+            ascii.clear();
+        }
+    }
+    fn flush_cjk(cjk: &mut Vec<char>, tokens: &mut Vec<String>) {
+        match cjk.len() {
+            0 => {}
+            1 => tokens.push(cjk[0].to_string()),
+            _ => {
+                for pair in cjk.windows(2) {
+                    tokens.push(pair.iter().collect());
+                }
+            }
+        }
+        cjk.clear();
+    }
+
+    let lower = text.to_lowercase();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut ascii = String::new();
+    let mut cjk: Vec<char> = Vec::new();
+    for ch in lower.chars() {
+        if ch.is_ascii_alphanumeric() {
+            flush_cjk(&mut cjk, &mut tokens);
+            ascii.push(ch);
+        } else if ch.is_alphabetic() && !ch.is_ascii() {
+            flush_ascii(&mut ascii, &mut tokens);
+            cjk.push(ch);
+        } else {
+            flush_ascii(&mut ascii, &mut tokens);
+            flush_cjk(&mut cjk, &mut tokens);
+        }
+    }
+    flush_ascii(&mut ascii, &mut tokens);
+    flush_cjk(&mut cjk, &mut tokens);
+
+    tokens.sort();
+    tokens.dedup();
+    tokens
+}
+
 fn skill_context_for(messages: &[ChatMessage], settings: &AgentSettings) -> String {
+    // 取最近一条“真正的用户问题”：跳过工具结果回喂消息，否则后续轮次会拿工具输出当查询。
     let query = messages
         .iter()
         .rev()
-        .find(|m| m.role == "user")
-        .map(|m| m.content.to_lowercase())
+        .find(|m| m.role == "user" && !m.content.trim_start().starts_with(TOOL_RESULT_MARKER))
+        .map(|m| m.content.clone())
         .unwrap_or_default();
-    if query.trim().is_empty() {
+    let query_tokens = match_tokens(&query);
+    if query_tokens.is_empty() {
         return String::new();
     }
     let skills = scan_skills(settings);
@@ -883,10 +964,9 @@ fn skill_context_for(messages: &[ChatMessage], settings: &AgentSettings) -> Stri
         .into_iter()
         .map(|skill| {
             let hay = format!("{} {}", skill.name, skill.description).to_lowercase();
-            let score = query
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| w.chars().count() >= 3)
-                .filter(|w| hay.contains(*w))
+            let score = query_tokens
+                .iter()
+                .filter(|t| hay.contains(t.as_str()))
                 .count();
             (score, skill)
         })
@@ -954,7 +1034,7 @@ fn spawn_mcp_server(server: &AgentMcpServerConfig) -> Result<std::process::Child
     cmd.args(&server.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .env_clear()
         .env(
             "PATH",
@@ -982,7 +1062,7 @@ fn mcp_initialize_messages(method: &str, params: Value) -> Vec<Value> {
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": { "name": "AI Go", "version": "1.5.5" }
+                "clientInfo": { "name": "AI Go", "version": env!("CARGO_PKG_VERSION") }
             }
         }),
         serde_json::json!({
@@ -1012,6 +1092,18 @@ fn mcp_exchange(
         .stdout
         .take()
         .ok_or_else(|| "MCP stdout 不可用".to_string())?;
+    // 收集 stderr：server 启动/握手失败时才有线索可回显，而不是只剩一句“响应超时”。
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    if let Some(mut stderr) = child.stderr.take() {
+        let buf = stderr_buf.clone();
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = stderr.read_to_string(&mut s);
+            if let Ok(mut guard) = buf.lock() {
+                *guard = s;
+            }
+        });
+    }
     for msg in mcp_initialize_messages(method, params) {
         let line =
             serde_json::to_string(&msg).map_err(|e| format!("序列化 MCP 请求失败: {}", e))?;
@@ -1036,12 +1128,24 @@ fn mcp_exchange(
         }
     });
 
-    let response = rx
-        .recv_timeout(Duration::from_secs(MCP_TIMEOUT_SECS))
-        .map_err(|_| "MCP server 响应超时".to_string());
+    let response = rx.recv_timeout(Duration::from_secs(MCP_TIMEOUT_SECS));
     let _ = child.kill();
     let _ = child.wait();
-    let response = response?;
+    let response = response.map_err(|_| {
+        let err = stderr_buf
+            .lock()
+            .ok()
+            .map(|g| g.trim().to_string())
+            .unwrap_or_default();
+        if err.is_empty() {
+            "MCP server 响应超时".to_string()
+        } else {
+            format!(
+                "MCP server 响应超时；server stderr: {}",
+                err.chars().take(2000).collect::<String>()
+            )
+        }
+    })?;
     if let Some(error) = response.get("error") {
         return Err(format!("MCP error: {}", error));
     }
@@ -1215,18 +1319,30 @@ fn build_agent_messages(messages: Vec<ChatMessage>, system: Option<String>) -> V
 
 fn parse_tool_request(reply: &str) -> Option<AgentToolRequest> {
     let trimmed = reply.trim();
-    let candidates = if trimmed.starts_with('{') {
-        vec![trimmed.to_string()]
+    // 整段就是一个 JSON 对象时允许省略 aigo_tool_call 外层；从正文里提取的 JSON 必须带该外层，
+    // 避免把模型“讲解工具用法”时写的示例 JSON 误判为真正的工具调用。
+    let (candidates, require_wrapper) = if trimmed.starts_with('{') {
+        (vec![trimmed.to_string()], false)
     } else {
-        extract_json_objects(trimmed)
+        (extract_json_objects(trimmed), true)
     };
 
     for candidate in candidates {
         let Ok(value) = serde_json::from_str::<Value>(&candidate) else {
             continue;
         };
-        let call = value.get("aigo_tool_call").unwrap_or(&value);
-        let tool = call.get("tool").and_then(Value::as_str)?.trim().to_string();
+        let call = match value.get("aigo_tool_call") {
+            Some(c) => c,
+            None if require_wrapper => continue,
+            None => &value,
+        };
+        let Some(tool) = call
+            .get("tool")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+        else {
+            continue;
+        };
         let args = call
             .get("args")
             .cloned()
@@ -1338,11 +1454,6 @@ pub fn agent_stop_stream(sid: String) -> Result<(), String> {
     Ok(())
 }
 
-#[command]
-pub fn agent_max_tool_rounds() -> u8 {
-    MAX_TOOL_ROUNDS
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1401,5 +1512,34 @@ mod tests {
         assert!(blocked_command_reason("rm -rf /tmp/a").is_some());
         assert!(blocked_command_reason("sudo whoami").is_some());
         assert!(blocked_command_reason("cargo check").is_none());
+    }
+
+    #[test]
+    fn raw_string_arg_preserves_whitespace() {
+        let args = serde_json::json!({ "content": "  line1\nline2\n" });
+        assert_eq!(raw_string_arg(&args, "content"), "  line1\nline2\n");
+        assert_eq!(raw_string_arg(&args, "missing"), "");
+    }
+
+    #[test]
+    fn match_tokens_handles_cjk_and_ascii() {
+        let tokens = match_tokens("查一下 NovaEmu 数据库连接");
+        // ASCII 词小写后整体成 token
+        assert!(tokens.iter().any(|t| t == "novaemu"));
+        // CJK 走相邻二元组，能匹配到“数据库”里的片段
+        assert!(tokens.iter().any(|t| t == "数据"));
+        assert!(tokens.iter().any(|t| t == "据库"));
+        // 不足 3 字符的 ASCII 片段被丢弃
+        assert!(match_tokens("ab cd").is_empty());
+    }
+
+    #[test]
+    fn ignores_example_tool_json_embedded_in_prose() {
+        // 正文里讲解工具用法的裸 JSON 不应被当成调用
+        let reply = r#"你可以这样用：{"tool":"run_command","args":{"command":"ls"}}，明白了吗？"#;
+        assert!(parse_tool_request(reply).is_none());
+        // 但带 aigo_tool_call 外层的仍然识别
+        let real = r#"好的。{"aigo_tool_call":{"tool":"run_command","args":{"command":"ls"}}}"#;
+        assert_eq!(parse_tool_request(real).map(|r| r.tool), Some("run_command".to_string()));
     }
 }

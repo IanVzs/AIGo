@@ -12,8 +12,8 @@ src-tauri/src/
 ├── ai_metrics.rs           # AI 调用指标聚合与 JSONL 落盘
 ├── probe_scheduler.rs      # 数据库后台探活调度器
 ├── commands/               # Tauri commands，前端 invoke 的主要边界
-│   ├── ai.rs               # Chat / 模型管理 / 流式 AI 命令
-│   ├── agent.rs            # 本地 Agent、权限、Skill、MCP、工具执行
+│   ├── ai.rs               # Chat（非流式回退）/ 模型管理命令
+│   ├── agent.rs            # 本地 Agent、流式对话与工具循环、权限、Skill、MCP
 │   ├── chat_store.rs       # Chat 会话持久化
 │   ├── config.rs           # 数据目录与配置文件
 │   ├── connection.rs       # 数据库连接管理

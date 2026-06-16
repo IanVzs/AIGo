@@ -46,7 +46,7 @@ src/*.html + src/js/*
 
 - `src-tauri/src/ai.rs`：OpenAI-compatible LLM 调用层，主备链、健康度、流式 SSE 解析。
 - `src-tauri/src/ai_metrics.rs`：LLM 调用指标聚合与 JSONL 落盘。
-- `src-tauri/src/commands/ai.rs`：Chat 页面用的 `ai_chat_stream`、`ai_chat_messages`、模型管理命令。
+- `src-tauri/src/commands/ai.rs`：Chat 页面用的 `ai_chat_messages`（非流式回退）与模型管理命令；流式与工具循环在 `commands/agent.rs`。
 - `src-tauri/src/commands/agent.rs`：本地 Agent、工具执行、Skill 扫描、MCP 调用、权限设置。
 - `src-tauri/src/commands/database.rs`：数据库查询、SQL 执行、AI 生成 SQL。
 - `src-tauri/src/database/*`：MySQL/PostgreSQL/Redis 连接池、自动重连和探活。
@@ -120,23 +120,23 @@ Agent 不是让模型直接控制电脑，而是“工具请求 + 用户审批 +
 
 设置页“智能体权限”管理以下配置，落盘到 `agent_settings.json`：
 
-- `approval_mode`：默认审批策略。
-  - `always_confirm`：每次工具调用都确认。
-  - `read_auto_write_confirm`：读取类自动，写文件/命令/MCP 确认。
-  - `session_trust_first`：优先使用会话信任和永久信任。
+- `approval_mode`：默认审批策略，三种行为彼此区分（永久信任在任意模式下都跳过确认，但不跳过安全检查）：
+  - `always_confirm`：读取与写文件/命令/MCP 都需确认，且不启用“本次信任”自动放行。
+  - `read_auto_write_confirm`：读取自动；写文件/命令/MCP 每次都需确认（不记会话信任）。
+  - `session_trust_first`：读取自动；写文件/命令/MCP 首次需确认，可用“本次信任”在本会话内自动放行同一目标。
 - `trusted_dirs`：可信目录。文件工具和命令 cwd 都必须在这些目录内。
 - `permanent_trusts`：永久信任规则。来自工具卡片的“永久信任”，可在设置页移除。
 - `skill_dirs`：Skill 扫描目录。
 - `mcp_servers`：MCP server 配置。
 
-前端卡片提供：
+前端卡片按当前模式提供操作：
 
 - 执行一次
-- 本次信任
+- 本次信任（仅 `session_trust_first` 模式出现，本会话内自动放行同一目标）
 - 永久信任
 - 拒绝
 
-注意：永久信任只跳过同一工具/目标的确认，不会跳过后端安全检查和高风险拦截。
+会话信任只存在于前端内存，重启即失效。永久信任只跳过同一工具/目标的确认，不会跳过后端安全检查和高风险拦截。
 
 ## Skill 管理与运行模式
 
@@ -147,9 +147,9 @@ Skill 采用本地目录扫描模式。设置页可添加目录，后端递归�
 
 运行时：
 
-1. `agent_run_turn` 读取最新用户消息。
+1. `agent_run_turn` 取最近一条真正的用户问题（跳过工具结果回喂消息）。
 2. 后端扫描已配置 Skill。
-3. 用 Skill 名称和描述与用户问题做轻量关键词匹配。
+3. 用 Skill 名称和描述与问题做轻量 token 匹配（ASCII 词 + CJK 相邻二元组）。
 4. 最多取 3 个匹配 Skill。
 5. 将 `SKILL.md` 内容截断后注入系统提示词。
 6. 模型按 Skill 中的流程和约束工作。
@@ -229,7 +229,7 @@ MCP 调用有 30 秒超时。MCP server 本身由用户配置，aigo 不会内�
 ## 已知边界
 
 - 当前 MCP 只支持 stdio 模式，不支持 SSE/HTTP MCP transport。
-- Skill 匹配是轻量关键词匹配，不是向量检索。
+- Skill 匹配是轻量 token 匹配（ASCII 词 + CJK 二元组），不是向量检索。
 - MCP tools 刷新会临时启动 server；如果 server 初始化很慢或需要交互登录，会超时或失败。
 - `run_command` 为安全起见不走 shell，不支持管道和重定向。
 - Agent 工具循环上限为 6 轮。

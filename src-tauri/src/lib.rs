@@ -71,8 +71,6 @@ pub fn run() {
             commands::ai::reset_llm_metrics,
             commands::ai::ai_chat,
             commands::ai::ai_chat_messages,
-            commands::ai::ai_chat_stream,
-            commands::ai::stop_ai_stream,
             // Chat 本地智能体工具
             commands::agent::agent_get_settings,
             commands::agent::agent_save_settings,
@@ -83,7 +81,6 @@ pub fn run() {
             commands::agent::agent_execute_tool,
             commands::agent::agent_run_turn,
             commands::agent::agent_stop_stream,
-            commands::agent::agent_max_tool_rounds,
             // 聊天会话持久化（多轮对话 / 历史归档）
             commands::chat_store::chat_load_sessions,
             commands::chat_store::chat_save_session,
