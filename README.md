@@ -9,7 +9,7 @@
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#-下载与安装)
 [![License](https://img.shields.io/badge/license-TBD-blue)](#-许可证)
 
-聊 AI · 管 MySQL/PostgreSQL/Redis · 写 SQL · 一堆开发者小工具  
+聊 AI + 本地 Agent · 管 MySQL/PostgreSQL/Redis · 写 SQL · 一堆开发者小工具  
 **原生 Rust 内核 · 零外部后端依赖 · 离线可用 · 启动 ~1 秒**
 
 </div>
@@ -20,7 +20,7 @@
 
 aigo 不是又一个 Electron 套壳的工具站。
 
-它用 **Tauri 2** 跑系统 WebView 渲染前端，**所有重活全部由 Rust 处理**——数据库连接池、HTTP 请求、AI 调用、连接探活、文件管理……前端只负责画 UI。
+它用 **Tauri 2** 跑系统 WebView 渲染前端，**所有重活全部由 Rust 处理**——数据库连接池、HTTP 请求、AI 调用、连接探活、Agent 工具执行与权限审批、文件管理……前端只负责画 UI。
 
 最终产物：
 
@@ -43,20 +43,33 @@ aigo 不是又一个 Electron 套壳的工具站。
 
 - **OpenAI 兼容协议**，可对接 DeepSeek / 火山 / Kimi / OpenAI / Claude 兼容网关
 - **流式输出 + 一键停止**：回答逐字吐出，生成中发送键变「停止」，中断后保留已生成内容
-- **多轮对话**：完整上下文记忆，左侧会话列表随时切换 / 重载 / 新建
-- **会话历史**：自动持久化到数据目录，支持搜索、置顶、重命名、归档、删除、清空
-- **逐对话选模型**：每个对话可单独锁定一个已配置模型，或交给主备链自动选择，回答上标注实际使用的模型
+- **思考模式**：支持的模型（如 `deepseek-reasoner`）单独展示推理过程，可折叠
+- **多轮对话 + 会话历史**：完整上下文，左侧列表切换 / 重载 / 新建；自动持久化，支持搜索、置顶、重命名、归档、删除、清空
+- **逐对话选模型**：单独锁定一个已配置模型或交给主备链自动选择，回答上标注实际使用的模型
 - **系统提示词 / 角色设定**：每个对话单独配置，约束 AI 身份与风格
 - **消息级操作**：重新生成 / 失败重试 / 编辑并重发 / 复制 / 删除 / 整段导出 Markdown
-- **多模型主备链**——主挂自动切备用 #1 → #2 → ……
-- **健康度感知**：滑动窗口失败计数，连续失败的模型自动冷却降级
-- **用量统计**：每个 profile 看 calls / 成功率 / tokens / 平均耗时 / 最近调用
-- **连通性测试**：每张卡片一键发 ping 测延迟
-- **API Key 自动脱敏**
-- **本地 Agent 模式**：AI 可请求读文件、写文件、列目录、执行命令和调用 MCP 工具，全部走 Rust 后端审批
-- **Skill / MCP 管理**：设置页可扫描本地 `SKILL.md`，配置 stdio MCP server，并统一管理信任规则
+- **多模型主备链 + 健康度感知**：主挂自动切备用 #1 → #2 → ……，连续失败的模型自动冷却降级
+- **用量统计 / 连通性测试 / API Key 自动脱敏**
 
 </td>
+<td width="50%" valign="top">
+
+### 本地 Agent · 受控的工具循环
+
+让 AI 真正动手，但每一步都攥在你手里：
+
+- **五种内置工具**：列目录 · 读文件 · 写文件 · 执行命令 · 调用 MCP
+- **受控循环**：模型请求工具 → 审批卡片 → Rust 后端执行 → 结果回喂模型，最多 6 轮
+- **三档审批策略**：每次确认 / 读自动写确认 / 会话信任优先
+- **信任分层**：执行一次 · 本次信任 · 永久信任 · 拒绝（永久信任可在设置撤销）
+- **可信目录沙箱**：文件读写与命令 cwd 必须落在可信目录内
+- **高风险拦截**：`rm -rf` / `sudo` / `mkfs` 等后端直接挡下；命令不走 shell、带超时与输出上限
+- **Skill 自动注入**：扫描本地 `SKILL.md`，按问题匹配相关流程注入提示词
+- **MCP（stdio）**：配置 server 后，AI 经 `mcp_call` 调用，同样走审批
+
+</td>
+</tr>
+<tr>
 <td width="50%" valign="top">
 
 ### 数据库管理 · MySQL / PostgreSQL / Redis
@@ -65,15 +78,15 @@ aigo 不是又一个 Electron 套壳的工具站。
 
 - **三库统一连接管理**，独立的连接池 + 自动重连
 - **后台探活调度器**周期 ping，前端实时显示在线/离线状态
+- **侧栏三态切换**：连接树 · 表搜索 · SQL 文件
+- **SQL 文件管理**：把常用 SQL / Redis 片段按分类存起来，随取随用
 - **CodeMirror SQL 编辑器** + 历史记录 + 收藏置顶
 - **GUI 查询构建器**——chip 风格的字段/WHERE/ORDER/LIMIT，不会写 SQL 也能查
 - **AI 自然语言生成 SQL**：把当前表结构喂给模型，回车直出
 - **数据浏览**：分页、字段说明配置、详情编辑（带主键检测）
 
 </td>
-</tr>
-<tr>
-<td valign="top">
+<td width="50%" valign="top">
 
 ### 工具集 · 17 个高频小工具
 
@@ -93,14 +106,16 @@ aigo 不是又一个 Electron 套壳的工具站。
 注册到 `tools-registry.js` 即可——**自己加新工具几行代码就行**。
 
 </td>
-<td valign="top">
+</tr>
+<tr>
+<td colspan="2" valign="top">
 
 ### 体验细节
 
-- **浅色 / 深色主题**，可跟随系统
+- **浅色 / 深色主题**，可跟随系统；**启动前同步套用主题**，暗色下不再先白屏再变黑
 - **自绘 24 px 极简标题栏**，跨平台统一观感
 - **UI 字体 / 等宽字体可分别配置**，自动探测系统已装字体
-- **配置存储目录可迁移**——切换目录时所有数据（SQL 历史、字段配置、数据库连接、AI 模型、Chat/Agent 配置与指标日志）一键搬家
+- **配置存储目录可迁移**——切换目录时所有数据（SQL 历史 / 文件、字段配置、数据库连接、AI 模型、Chat/Agent 配置与指标日志）一键搬家
 - **DevTools 默认关闭**，需要时在设置里开启
 - **跨平台**：Linux / macOS / Windows 三端通用代码路径
 
@@ -114,7 +129,7 @@ aigo 不是又一个 Electron 套壳的工具站。
 
 <div align="center">
 <img src="screenshot/db-browser.png" alt="aigo 数据库浏览界面" width="100%" />
-<sub>数据库浏览：左侧连接树 · 上方多 Tab · GUI 查询构建器 · SQL 编辑器 · SQL 历史/收藏弹层 · 表格数据</sub>
+<sub>数据库浏览：左侧连接树 · 多 Tab · AI 自然语言生成 SQL · 表格数据（图中为示例 mock 数据）</sub>
 </div>
 
 ---
@@ -255,15 +270,15 @@ aigo 的 AI 能力（聊天、SQL 生成）都需要先配模型：
 1. 配好 AI 模型后打开「聊天」
 2. 直接提出需要本地上下文或动作的任务，例如「读一下这个文件并总结」「跑一下 cargo check」
 3. AI 若需要本地动作，会发起工具请求；界面会显示审批卡片
-4. 你可以选择「执行一次」「本次信任」「永久信任」或「拒绝」
+4. 卡片按当前审批策略给出「执行一次 / 本次信任 / 永久信任 / 拒绝」（「本次信任」仅在“会话信任优先”策略下出现）
 5. 工具结果会回喂给模型，模型继续回答
 
 ### 配置 Skill / MCP
 
 1. 打开「设置」→「智能体权限」
-2. 在 **Skills** 中添加包含 `SKILL.md` 的目录，点击刷新后 Chat 会按问题自动匹配注入
-3. 在 **MCP Servers** 中添加 stdio MCP server（如 `npx ...` / `node ...` / `python ...`）
-4. 点击 server 的 `tools` 可刷新工具列表；实际调用仍会走审批卡片
+2. **Skills**：点「管理 Skill」打开弹窗——添加 / 移除目录、按目录折叠浏览技能卡片；Chat 会按问题自动匹配并注入相关 `SKILL.md`
+3. **MCP Servers**：点「管理 MCP」打开弹窗——表单式添加 / 编辑 stdio server（`npx` / `node` / `python`）、启停、查看工具列表
+4. AI 经 `mcp_call` 调用 MCP 工具时，仍会弹审批卡片
 
 ---
 
@@ -388,9 +403,8 @@ aigo 不会污染应用安装目录，所有配置都放在 **用户数据目录
 
 ## 开发者文档
 
-- [`aidoc/architecture.md`](aidoc/architecture.md) — 当前软件架构、Chat Agent、Skill、MCP 运行模式
+- [`aidoc/architecture.md`](aidoc/architecture.md) — 当前软件架构、Chat Agent、主题防闪烁、Skill、MCP 运行模式
 - [`src-tauri/src/README.md`](src-tauri/src/README.md) — Rust 模块详细说明
-- [`.cursor/rules/git-commit-messages.mdc`](.cursor/rules/git-commit-messages.mdc) — 提交信息规范
 
 ---
 
