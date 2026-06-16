@@ -367,6 +367,118 @@
         transform: translate(-50%, 0);
       }
 
+      /* 管理弹窗（Skills / MCP 共用外壳）+ 概要 */
+      .agent-stat-row { display: flex; gap: 8px; flex-wrap: wrap; }
+      .agent-stat {
+        font-size: 12px; color: var(--text-secondary);
+        background: var(--bg-secondary); border: 1px solid var(--border-light);
+        border-radius: 999px; padding: 3px 10px;
+      }
+      .mgr-modal {
+        width: 100%; max-width: 720px; max-height: 86vh;
+        display: flex; flex-direction: column;
+        background: var(--bg-primary);
+        border: 1px solid var(--border-color);
+        border-radius: 14px;
+        box-shadow: 0 24px 56px rgba(0,0,0,0.25);
+        overflow: hidden;
+      }
+      .mgr-modal-head {
+        display: flex; align-items: center; justify-content: space-between; gap: 12px;
+        padding: 14px 18px; border-bottom: 1px solid var(--border-color); flex-shrink: 0;
+      }
+      .mgr-modal-title { font-size: 16px; font-weight: 600; color: var(--text-primary); }
+      .mgr-modal-actions { display: flex; align-items: center; gap: 8px; }
+      .mgr-modal-close {
+        border: none; background: transparent; color: var(--text-muted);
+        font-size: 20px; line-height: 1; cursor: pointer; padding: 2px 8px; border-radius: 6px;
+      }
+      .mgr-modal-close:hover { color: var(--text-primary); background: var(--bg-tertiary); }
+      .mgr-modal-body {
+        padding: 16px 18px; overflow-y: auto;
+        display: flex; flex-direction: column; gap: 12px;
+      }
+      .mgr-empty { color: var(--text-muted); font-size: 13px; padding: 10px 2px; }
+      .mgr-empty.small { grid-column: 1 / -1; padding: 4px 0; font-size: 12px; }
+
+      /* Skills 分组 + 卡片 */
+      .skill-group {
+        border: 1px solid var(--border-color); border-radius: 10px;
+        background: var(--bg-tertiary); overflow: hidden;
+      }
+      .skill-group-head {
+        display: flex; align-items: center; justify-content: space-between; gap: 10px;
+        padding: 10px 12px; cursor: pointer; user-select: none;
+      }
+      .skill-group-head:hover { background: var(--bg-secondary); }
+      .skill-group-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+      .skill-group-caret { color: var(--text-muted); font-size: 11px; width: 12px; flex-shrink: 0; text-align: center; }
+      .skill-group-path { color: var(--text-secondary); font-size: 12.5px; word-break: break-all; }
+      .skill-group-count {
+        flex-shrink: 0; font-size: 11px; color: var(--text-muted);
+        background: var(--bg-secondary); border: 1px solid var(--border-light);
+        border-radius: 999px; padding: 1px 8px;
+      }
+      .skill-group-body {
+        display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+        gap: 10px; padding: 2px 12px 14px;
+      }
+      .skill-group-body.collapsed { display: none; }
+      .skill-card {
+        border: 1px solid var(--border-light); border-radius: 8px;
+        background: var(--bg-secondary); padding: 10px 12px;
+        display: flex; flex-direction: column; gap: 5px; min-width: 0;
+      }
+      .skill-card-name { font-size: 13px; font-weight: 600; color: var(--text-primary); word-break: break-word; }
+      .skill-card-desc {
+        font-size: 11.5px; color: var(--text-muted); line-height: 1.5;
+        display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+      }
+
+      /* MCP server 卡片 */
+      .mcp-card {
+        border: 1px solid var(--border-color); border-radius: 10px;
+        background: var(--bg-tertiary); padding: 12px;
+        display: flex; flex-direction: column; gap: 8px;
+      }
+      .mcp-card.disabled { opacity: 0.6; }
+      .mcp-card-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+      .mcp-card-name { font-size: 13.5px; font-weight: 600; color: var(--text-primary); }
+      .mcp-card-id { font-size: 11px; color: var(--text-muted); }
+      .mcp-badge {
+        font-size: 10.5px; border-radius: 999px; padding: 1px 8px;
+        border: 1px solid var(--border-light); color: var(--text-muted); background: var(--bg-secondary);
+      }
+      .mcp-badge.off { color: var(--error-color); border-color: var(--error-color); }
+      .mcp-card-cmd {
+        font-size: 12px; color: var(--text-secondary); word-break: break-all;
+        background: var(--bg-secondary); border: 1px solid var(--border-light);
+        border-radius: 8px; padding: 7px 9px;
+      }
+      .mcp-card-meta { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11px; color: var(--text-muted); }
+      .mcp-card-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+      .mcp-tools { border-top: 1px dashed var(--border-light); padding-top: 8px; }
+      .mcp-tools-head {
+        display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none;
+        font-size: 12px; color: var(--text-secondary);
+      }
+      .mcp-tools-caret { color: var(--text-muted); font-size: 11px; width: 12px; text-align: center; }
+      .mcp-tools-body {
+        display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+        gap: 8px; margin-top: 8px;
+      }
+      .mcp-tools-body.collapsed { display: none; }
+      .mcp-tool {
+        border: 1px solid var(--border-light); border-radius: 8px;
+        background: var(--bg-secondary); padding: 8px 10px;
+        display: flex; flex-direction: column; gap: 3px; min-width: 0;
+      }
+      .mcp-tool-name { font-size: 12px; font-weight: 600; color: var(--text-primary); word-break: break-word; }
+      .mcp-tool-desc {
+        font-size: 11px; color: var(--text-muted); line-height: 1.45;
+        display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+      }
+
       .ai-panel {
         background: var(--bg-tertiary);
         border: 1px solid var(--border-color);
