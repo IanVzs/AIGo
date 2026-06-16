@@ -19,22 +19,65 @@
   }
 
   var DEVTOOLS_SHORTCUTS_KEY = 'devtoolsShortcutsEnabled';
+  var DEVTOOLS_TOGGLE_MSG = 'aigo-devtools-toggle';
+  var DEVTOOLS_SET_MSG = 'aigo-devtools-set';
+
+  function topWindow() {
+    try { return global.top || global; } catch (e) { return global; }
+  }
+  function isTopWindow() {
+    try { return global.top === global; } catch (e) { return true; }
+  }
 
   function isDevtoolsShortcutsEnabled() {
     try { return localStorage.getItem(DEVTOOLS_SHORTCUTS_KEY) === 'true'; }
     catch (e) { return false; }
   }
 
-  function setDevtoolsShortcutsEnabled(enabled) {
+  function persistDevtoolsLocal(enabled) {
     try { localStorage.setItem(DEVTOOLS_SHORTCUTS_KEY, enabled ? 'true' : 'false'); } catch (e) {}
     try {
       document.dispatchEvent(new CustomEvent('aigo-devtoolschange', { detail: { enabled: !!enabled } }));
     } catch (e) {}
   }
 
+  // iframe 的 localStorage 在本 WebView 里互相隔离：开关在「设置」iframe 里写，但快捷键会在
+  // 任意获得焦点的 iframe / 顶层触发——各自读隔离的 localStorage 永远是 false，于是开关“失效”。
+  // 解法：把权威状态与真正的 toggle 都集中到顶层窗口，子页通过 postMessage 汇聚（postMessage
+  // 是跨 frame 可靠通道，与主题 / 字体同步用的是同一套机制）。
+  function setDevtoolsShortcutsEnabled(enabled) {
+    persistDevtoolsLocal(enabled);
+    try {
+      var top = topWindow();
+      if (top && top !== global && typeof top.postMessage === 'function') {
+        top.postMessage({ type: DEVTOOLS_SET_MSG, enabled: !!enabled }, '*');
+      }
+    } catch (e) {}
+  }
+
+  function toggleDevtoolsViaTauri() {
+    var internals = global.__TAURI_INTERNALS__;
+    if (!internals || typeof internals.invoke !== 'function') return;
+    internals.invoke('plugin:webview|internal_toggle_devtools').catch(function (err) {
+      console.warn('[devtools] toggle failed:', err);
+    });
+  }
+
   function installDevtoolsShortcuts() {
     if (!global.document || global.__AIGO_DEVTOOLS_SHORTCUTS__) return;
     global.__AIGO_DEVTOOLS_SHORTCUTS__ = true;
+
+    // 仅顶层窗口持有权威开关状态并执行真正的 toggle；子页的快捷键 / 设置变更都 postMessage 汇聚到这里。
+    global.addEventListener('message', function (event) {
+      var data = event.data;
+      if (!data || !isTopWindow()) return;
+      if (data.type === DEVTOOLS_SET_MSG) {
+        persistDevtoolsLocal(!!data.enabled);
+      } else if (data.type === DEVTOOLS_TOGGLE_MSG) {
+        if (isDevtoolsShortcutsEnabled()) toggleDevtoolsViaTauri();
+      }
+    });
+
     global.document.addEventListener('keydown', function (event) {
       var isF12 = event.key === 'F12' || event.code === 'F12';
       var isInspectShortcut = event.ctrlKey && event.shiftKey && event.code === 'KeyI';
@@ -43,14 +86,8 @@
       event.preventDefault();
       event.stopImmediatePropagation();
 
-      if (!isDevtoolsShortcutsEnabled()) return;
-
-      var internals = global.__TAURI_INTERNALS__;
-      if (!internals || typeof internals.invoke !== 'function') return;
-
-      internals.invoke('plugin:webview|internal_toggle_devtools').catch(function (err) {
-        console.warn('[devtools] toggle failed:', err);
-      });
+      // 统一交给顶层判定与执行（自己就是顶层时，postMessage 给自己同样成立）。
+      try { topWindow().postMessage({ type: DEVTOOLS_TOGGLE_MSG }, '*'); } catch (e) {}
     }, true);
   }
 

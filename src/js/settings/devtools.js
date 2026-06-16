@@ -18,6 +18,11 @@
 
   function init() {
     syncToggle();
+    // 把持久化的开关状态同步给顶层窗口：iframe localStorage 互相隔离，
+    // 顶层需要据此判定快捷键是否放行（否则重启后要重新拨动开关才生效）。
+    if (global.ThemeManager) {
+      global.ThemeManager.setDevtoolsShortcutsEnabled(global.ThemeManager.isDevtoolsShortcutsEnabled());
+    }
     document.addEventListener('aigo-devtoolschange', syncToggle);
   }
 
