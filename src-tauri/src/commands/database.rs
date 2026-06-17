@@ -151,6 +151,16 @@ fn sql_returns_rows(sql: &str) -> bool {
     )
 }
 
+/// 判断 SQL 是否能安全地包成派生表用于翻页：
+/// `SELECT * FROM (<sql>) AS _aigo_paged LIMIT N OFFSET M`
+///
+/// 在 MySQL / Lindorm / PostgreSQL 里，只有 `SELECT` 和 `WITH`（CTE 引出的 SELECT）
+/// 才是合法的子查询；`SHOW` / `DESC` / `DESCRIBE` / `EXPLAIN` 强行包进去都会被解析器
+/// 拒绝（例如 Lindorm 上 `SHOW CREATE TABLE foo` 被包出来直接报语法错误）。
+fn sql_can_be_subquery_wrapped(sql: &str) -> bool {
+    matches!(first_sql_keyword(sql).as_str(), "SELECT" | "WITH")
+}
+
 #[tauri::command]
 pub async fn get_databases(
     app: AppHandle,
@@ -794,6 +804,12 @@ pub async fn execute_sql_paged(
         conn.query_drop(&use_db_query)
             .map_err(|e| format!("切换数据库失败: {}", e))?;
 
+        // SHOW / DESC / DESCRIBE / EXPLAIN 不能被包成子查询（强行包会被 MySQL/Lindorm
+        // 解析器拒绝），结果集本身也很小，不需要翻页。这里原样直接执行。
+        if !sql_can_be_subquery_wrapped(cleaned) {
+            return mysql_query_unpaged(&mut conn, cleaned);
+        }
+
         let data_sql = format!(
             "SELECT * FROM ({}) AS `_aigo_paged` LIMIT {} OFFSET {}",
             cleaned, limit, offset
@@ -816,6 +832,11 @@ pub async fn execute_sql_paged(
         })
     } else if conn.db_type == "postgres" || conn.db_type == "postgresql" {
         let mut client = acquire_pg_for_command(&app, &connection_id, &db_name)?;
+
+        // PG 这边 SHOW / EXPLAIN 同样不能作为派生表，兜底走直接执行。
+        if !sql_can_be_subquery_wrapped(cleaned) {
+            return pg_query_unpaged(&mut client, cleaned);
+        }
 
         let data_sql = format!(
             "SELECT * FROM ({}) AS _aigo_paged LIMIT {} OFFSET {}",
@@ -901,6 +922,73 @@ fn mysql_rows_to_json(rows: Vec<mysql::Row>) -> Vec<serde_json::Value> {
         result.push(serde_json::Value::Object(map));
     }
     result
+}
+
+/// 不包装 / 不分页地原样执行一条 MySQL 查询（流式拉行 + QUERY_ROW_CAP 上限）。
+/// 用于 `SHOW` / `DESC` / `EXPLAIN` 这类不能作为子查询的语句走 `execute_sql_paged` 时的兜底。
+fn mysql_query_unpaged(
+    conn: &mut mysql::PooledConn,
+    sql: &str,
+) -> Result<TableDataResponse, String> {
+    let mut qr = conn
+        .query_iter(sql)
+        .map_err(|e| format!("SQL 查询执行失败: {}", e))?;
+    let column_names: Vec<String> = qr
+        .columns()
+        .as_ref()
+        .iter()
+        .map(|c| c.name_str().to_string())
+        .collect();
+
+    let mut result: Vec<serde_json::Value> = Vec::new();
+    let mut truncated = false;
+    for (i, row_res) in qr.by_ref().enumerate() {
+        if i >= QUERY_ROW_CAP {
+            truncated = true;
+            break;
+        }
+        let row = row_res.map_err(|e| format!("读取行失败: {}", e))?;
+        let mut map = serde_json::Map::new();
+        for (col_idx, column_name) in column_names.iter().enumerate() {
+            let v = match row.get_opt::<mysql::Value, _>(col_idx) {
+                Some(Ok(v)) => mysql_value_to_json(v),
+                _ => serde_json::Value::Null,
+            };
+            map.insert(column_name.clone(), v);
+        }
+        result.push(serde_json::Value::Object(map));
+    }
+    drop(qr);
+
+    let total = result.len();
+    Ok(TableDataResponse {
+        table_name: "query_result".to_string(),
+        data: result,
+        total,
+        total_exact: !truncated,
+        truncated: Some(truncated),
+    })
+}
+
+/// 不包装 / 不分页地原样执行一条 PostgreSQL 查询（QUERY_ROW_CAP 上限）。
+/// 用于 `SHOW` / `EXPLAIN` 这类不能作为子查询的语句走 `execute_sql_paged` 时的兜底。
+fn pg_query_unpaged(client: &mut PgConn, sql: &str) -> Result<TableDataResponse, String> {
+    let msgs = client
+        .simple_query(sql)
+        .map_err(|e| format!("SQL 执行失败: {}", e))?;
+    let mut data = pg_simple_rows_to_json(&msgs);
+    let truncated = data.len() > QUERY_ROW_CAP;
+    if truncated {
+        data.truncate(QUERY_ROW_CAP);
+    }
+    let total = data.len();
+    Ok(TableDataResponse {
+        table_name: "query_result".to_string(),
+        data,
+        total,
+        total_exact: !truncated,
+        truncated: Some(truncated),
+    })
 }
 
 fn execute_pg_query(

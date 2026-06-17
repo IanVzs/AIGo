@@ -235,6 +235,18 @@ function sqlReturnsRows(sql) {
   return ['SELECT', 'SHOW', 'DESCRIBE', 'DESC', 'EXPLAIN', 'WITH'].includes(kw);
 }
 
+/** 判断 SQL 是否能走「翻页通道」(execute_sql_paged)。
+ *  翻页通道会把 SQL 包成 `SELECT * FROM (<sql>) AS _aigo_paged LIMIT N OFFSET M`，
+ *  只有 SELECT / WITH（CTE 引出的 SELECT）才是合法的子查询。
+ *  SHOW / DESC / DESCRIBE / EXPLAIN 也返回结果集，但被包就会报语法错误
+ *  （比如 Lindorm 上 `SHOW CREATE TABLE foo` 包出来直接被解析器拒绝），
+ *  这类语句应走 execute_sql_query 直接执行。 */
+function sqlIsPageable(sql) {
+  const head = sqlStripLeadingComments(sql).split(/\s+/)[0] || '';
+  const kw = head.replace(/[^A-Za-z]/g, '').toUpperCase();
+  return ['SELECT', 'WITH'].includes(kw);
+}
+
 /** 根据连接 db_type 给表名生成默认的 `SELECT *` SQL */
 function defaultBrowseSql(dbType, tableName) {
   if (dbType === 'postgres' || dbType === 'postgresql') {
@@ -342,6 +354,29 @@ function setDataStatus(tabId, text, state) {
   statusEl.textContent = text || '';
   statusEl.classList.toggle('is-error', state === 'error');
   statusEl.classList.toggle('is-loading', state === 'loading');
+  // 完整文案也写到 title 上，便于鼠标 hover 看长报错。
+  statusEl.title = text || '';
+}
+
+/** 在数据表 `<tbody>` 里放一行铺满整张表的占位/状态/报错行。
+ *  数据 tab 里 thead 列数会随上一次结果变化（可能是 1 列也可能是十几列），
+ *  没 colspan 时报错文案只会塞进第一列再被 `text-overflow: ellipsis` 截掉，
+ *  用户看到的就只剩"查询失败"。这里按当前 thead 列数算 colspan，把整行让出来。 */
+function buildDataTableStatusRow(dataHeaderRow, contentHtml, opts) {
+  const colCount = Math.max(1, (dataHeaderRow && dataHeaderRow.children && dataHeaderRow.children.length) || 1);
+  const variant = (opts && opts.variant) || 'info';
+  const colorVar =
+    variant === 'error' ? 'var(--text-danger)' :
+    variant === 'muted' ? 'var(--text-muted)' :
+    'var(--text-primary)';
+  // pre-wrap + break-word 让长错误消息能换行；padding 让多行报错不挤在一起。
+  return (
+    '<tr><td colspan="' + colCount + '" ' +
+    'style="text-align:center;color:' + colorVar + ';white-space:pre-wrap;' +
+    'word-break:break-word;padding:16px 24px;line-height:1.5;">' +
+    contentHtml +
+    '</td></tr>'
+  );
 }
 
 function setResultStatus(tabId, response, source) {
@@ -2802,7 +2837,11 @@ async function loadTableData(connectionId, dbName, tableName, tabId) {
   }
   
   dataHeaderRow.innerHTML = '<th>-</th>';
-  dataBody.innerHTML = '<tr><td><div class="table-loading-overlay"><span class="db-spinner"></span> 加载数据中…</div></td></tr>';
+  dataBody.innerHTML = buildDataTableStatusRow(
+    dataHeaderRow,
+    '<div class="table-loading-overlay"><span class="db-spinner"></span> 加载数据中…</div>',
+    { variant: 'muted' }
+  );
   setDataStatus(tabId, '加载数据中...', 'loading');
   if (execBtn) execBtn.disabled = true;
   
@@ -2846,15 +2885,15 @@ async function loadTableData(connectionId, dbName, tableName, tabId) {
     await renderTableData(tableData.data, dataHeaderRow, dataBody, dbType, 'browse');
   } catch (error) {
     console.error('加载表数据时出错:', error);
-    setDataStatus(tabId, '加载失败', 'error');
+    const errText = String(error);
+    const summary = errText.length > 160 ? errText.slice(0, 160) + '…' : errText;
+    setDataStatus(tabId, '加载失败: ' + summary, 'error');
     updateDataPager(tabId, null, 'query');
-    dataBody.innerHTML = `
-      <tr>
-        <td style="text-align:center;color:var(--text-danger);">
-          加载失败: ${error}
-        </td>
-      </tr>
-    `;
+    dataBody.innerHTML = buildDataTableStatusRow(
+      dataHeaderRow,
+      '<strong>加载失败</strong>\n' + escapeHtml(errText),
+      { variant: 'error' }
+    );
   } finally {
     if (execBtn) execBtn.disabled = false;
   }
@@ -3152,14 +3191,22 @@ function initTabSqlQuery(tabId, queryType = 'mysql') {
     
     const dataHeaderRow = document.getElementById(tabId + '_dataHeaderRow');
     const dataBody = document.getElementById(tabId + '_dataBody');
-    if (dataBody) dataBody.innerHTML = '<tr><td><div class="table-loading-overlay"><span class="db-spinner"></span> 执行查询中…</div></td></tr>';
+    if (dataBody) {
+      dataBody.innerHTML = buildDataTableStatusRow(
+        dataHeaderRow,
+        '<div class="table-loading-overlay"><span class="db-spinner"></span> 执行查询中…</div>',
+        { variant: 'muted' }
+      );
+    }
     setDataStatus(tabId, '执行查询中...', 'loading');
     
     try {
       const { invoke } = getTauriApi();
-      // SELECT 类 SQL（非 redis）走分页通道：让翻页和"当前 SQL"联动，
+      // SELECT / WITH（非 redis）走分页通道：让翻页和"当前 SQL"联动，
       // 同时拿到 total 让 pager 显示正确总页数。
-      const usePaged = queryType !== 'redis' && sqlReturnsRows(sql);
+      // SHOW / DESC / DESCRIBE / EXPLAIN 也返回结果集但不能作为子查询，
+      // 走 execute_sql_query 直接执行。
+      const usePaged = queryType !== 'redis' && sqlIsPageable(sql);
       let result;
       let source;
       if (usePaged) {
@@ -3193,9 +3240,19 @@ function initTabSqlQuery(tabId, queryType = 'mysql') {
       
     } catch (error) {
       console.error('查询失败:', error);
-      setDataStatus(tabId, '查询失败', 'error');
+      const errText = String(error);
+      // 状态栏只放一行简报（textContent 限长，避免超长 MySQL 错误把 footer 撑炸），
+      // 完整内容塞进表格中央那行，并通过 title 在 hover 时显示。
+      const summary = errText.length > 160 ? errText.slice(0, 160) + '…' : errText;
+      setDataStatus(tabId, '查询失败: ' + summary, 'error');
       updateDataPager(tabId, null, 'query');
-      if (dataBody) dataBody.innerHTML = '<tr><td style="text-align:center;color:var(--text-danger);">查询失败: ' + escapeHtml(String(error)) + '</td></tr>';
+      if (dataBody) {
+        dataBody.innerHTML = buildDataTableStatusRow(
+          dataHeaderRow,
+          '<strong>查询失败</strong>\n' + escapeHtml(errText),
+          { variant: 'error' }
+        );
+      }
     } finally {
       _executing = false;
       executeBtn.disabled = false;
