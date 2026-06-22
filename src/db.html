@@ -69,26 +69,112 @@
         border-bottom: 1px solid var(--border-color);
       }
       
-      /* AI + SQL 编辑器视觉一体：外层 border 包两个子输入，中间分隔线 */
+      /* AI + SQL 编辑器视觉一体：外层 border 包两个子输入，中间分隔线
+         两态自适应：
+         - workspace（专注写）：max-height = --sql-workspace-height（用户可拖拽，持久化）
+         - compact（让位结果）：max-height = --sql-compact-height（约 2 行）+ 渐隐遮罩 + N 行徽章
+         切换由 JS（initTabSqlQuery）驱动：focus/输入 → workspace；执行成功 / Esc → compact */
       .unified-input-group {
         flex: 1;
         min-width: 0;
         display: flex;
         align-items: stretch;
+        position: relative;
+        --sql-workspace-height: 200px;
+        --sql-compact-height: 56px;
         border: 1px solid var(--border-color);
         border-radius: 4px;
         background-color: var(--bg-primary);
         overflow: hidden;
         transition: border-color 0.2s, box-shadow 0.2s;
       }
+      .unified-input-group[data-sql-state="compact"] {
+        border-color: rgba(var(--accent-primary-rgb), 0.35);
+      }
       .unified-input-group:focus-within {
         border-color: var(--accent-primary);
         box-shadow: 0 0 0 2px rgba(var(--accent-primary-rgb), 0.1);
+      }
+      /* 高度由 JS 调 editor.setSize(null, px) 控制，写到 .CodeMirror 的 inline style.height；
+         CSS 这边只挂 transition（在 .CodeMirror 主规则里），实现状态切换/拖拽时的平滑过渡。
+         CSS 变量 --sql-workspace-height 由 resize 手柄写入，供 JS 读取并喂给 setSize。 */
+      /* compact 态底部渐隐遮罩：暗示"还有内容、点击展开" */
+      .unified-input-group[data-sql-state="compact"]::after {
+        content: '';
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 18px;
+        pointer-events: none;
+        background: linear-gradient(to bottom, transparent, var(--bg-primary) 90%);
+        z-index: 1;
+      }
+      /* 行数溢出徽章：仅 compact 且 lineCount > 阈值时由 JS 控制显示 */
+      .sql-overflow-badge {
+        position: absolute;
+        right: 6px;
+        bottom: 4px;
+        z-index: 2;
+        display: none;
+        align-items: center;
+        gap: 4px;
+        height: 18px;
+        padding: 0 7px;
+        font-size: 10px;
+        font-weight: 500;
+        color: var(--accent-primary);
+        background-color: var(--bg-secondary);
+        border: 1px solid rgba(var(--accent-primary-rgb), 0.35);
+        border-radius: 9px;
+        cursor: pointer;
+        white-space: nowrap;
+        user-select: none;
+        transition: background-color 0.15s ease;
+      }
+      .sql-overflow-badge:hover {
+        background-color: var(--bg-hover);
+      }
+      .unified-input-group[data-sql-state="compact"] .sql-overflow-badge.is-visible {
+        display: inline-flex;
+      }
+      /* 行向 resize 手柄：仅 workspace 态显示
+         贴 group 底部内侧 4px，被 group 的 overflow: hidden 完整保留；
+         hover 时一条横线指示可拖。双击重置默认高度。 */
+      .sql-resize-handle {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 4px;
+        cursor: row-resize;
+        z-index: 3;
+        display: none;
+        background-color: transparent;
+        transition: background-color 0.2s ease;
+      }
+      .unified-input-group[data-sql-state="workspace"] .sql-resize-handle {
+        display: block;
+      }
+      .sql-resize-handle:hover,
+      .sql-resize-handle.is-dragging {
+        background-color: var(--accent-primary);
+      }
+      /* 拖拽过程中：全局 row-resize 光标 + 禁文本选择 */
+      body.sql-resize-dragging {
+        cursor: row-resize !important;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      body.sql-resize-dragging .unified-input-group .CodeMirror {
+        transition: none !important;
       }
       .ai-nl-input {
         flex: 0 0 25%;
         min-width: 0;
         padding: 0 8px;
+        /* stretch（默认）：跟 CM 等高；workspace 态 input 文本自然垂直居中，
+           视觉上呈现"左侧 AI 列 / 右侧 SQL 列"的并排关系，比强制 36px + 大段空白更自洽 */
         font-size: 12px;
         color: var(--text-primary);
         background-color: transparent;
@@ -560,12 +646,12 @@
       .note-edit-save { background: var(--accent-primary); color: white; }
       .note-edit-cancel { background: var(--bg-secondary); color: var(--text-secondary); border: 1px solid var(--border-color) !important; }
       
-      /* CodeMirror 样式 - 让它看起来像输入框 */
+      /* CodeMirror 样式 - 让它看起来像输入框
+         注：height 不强制 auto——由 JS 用 editor.setSize(null, px) 控制，
+         CM 才能正确处理 scrollbar 占位（padding/margin -50px trick）。
+         CSS 只负责 transition height，让 setSize 写的 inline style 变化平滑过渡。 */
       .CodeMirror {
-        height: auto !important;
         min-height: 36px;
-        max-height: none !important;
-        overflow-y: hidden !important;
         overflow-x: hidden !important;
         border: 1px solid var(--border-color) !important;
         border-radius: 4px !important;
@@ -574,7 +660,9 @@
         line-height: 1.5 !important;
         padding: 8px 12px !important;
         margin: 0 !important;
-        transition: border-color 0.2s ease, box-shadow 0.2s ease;
+        transition: height 220ms cubic-bezier(0.4, 0, 0.2, 1),
+                    border-color 0.2s ease,
+                    box-shadow 0.2s ease;
         width: 100% !important;
       }
       
@@ -591,8 +679,10 @@
         border-left: 2px solid var(--text-primary) !important;
       }
       
+      /* 不再覆盖 .CodeMirror-scroll 的 overflow——CM 源码里 overflow: scroll !important
+         是"Things will break if this is overridden"，配合负 margin / padding 隐藏原生滚动条
+         占位。我们只通过 max-height 限制可视高度，让 CM 自己决定何时露出 scrollbar。 */
       .CodeMirror-scroll {
-        overflow-y: hidden !important;
         overflow-x: auto !important;
       }
       

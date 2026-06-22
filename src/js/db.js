@@ -2052,32 +2052,36 @@ function createRedisConsoleTab(connectionId, dbName) {
   tabPane.innerHTML = `
     <div class="table-structure">
       <div class="sql-query-container">
-        <div class="sql-input-wrapper">
-          <textarea id="${tabId}_sqlQueryInput" class="sql-query-input" placeholder="输入 Redis 命令，例如: KEYS *"></textarea>
-        </div>
-        <div class="sql-buttons">
-          <button class="btn btn-primary btn-sm" id="${tabId}_executeSqlBtn">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <polygon points="5 3 19 12 5 21 5 3"></polygon>
-            </svg>
-            执行
-          </button>
-          <button class="btn btn-secondary btn-sm" id="${tabId}_historySqlBtn">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <circle cx="12" cy="12" r="10"></circle>
-              <polyline points="12 6 12 12 16 14"></polyline>
-            </svg>
-            历史
-          </button>
-          <button class="btn btn-secondary btn-sm" id="${tabId}_fieldsBtn">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <rect x="3" y="3" width="7" height="7"></rect>
-              <rect x="14" y="3" width="7" height="7"></rect>
-              <rect x="14" y="14" width="7" height="7"></rect>
-              <rect x="3" y="14" width="7" height="7"></rect>
-            </svg>
-            字段
-          </button>
+        <div class="sql-exec-row">
+          <div class="unified-input-group">
+            <div class="sql-input-wrapper">
+              <textarea id="${tabId}_sqlQueryInput" class="sql-query-input" placeholder="输入 Redis 命令，例如: KEYS *"></textarea>
+            </div>
+          </div>
+          <div class="sql-buttons">
+            <button class="btn btn-primary btn-sm" id="${tabId}_executeSqlBtn">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polygon points="5 3 19 12 5 21 5 3"></polygon>
+              </svg>
+              执行
+            </button>
+            <button class="btn btn-secondary btn-sm" id="${tabId}_historySqlBtn">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="10"></circle>
+                <polyline points="12 6 12 12 16 14"></polyline>
+              </svg>
+              历史
+            </button>
+            <button class="btn btn-secondary btn-sm" id="${tabId}_fieldsBtn">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="3" y="3" width="7" height="7"></rect>
+                <rect x="14" y="3" width="7" height="7"></rect>
+                <rect x="14" y="14" width="7" height="7"></rect>
+                <rect x="3" y="14" width="7" height="7"></rect>
+              </svg>
+              字段
+            </button>
+          </div>
         </div>
       </div>
       <div class="table-container">
@@ -2899,6 +2903,246 @@ async function loadTableData(connectionId, dbName, tableName, tabId) {
   }
 }
 
+/**
+ * SQL 编辑器两态状态机（workspace ↔ compact）。
+ *
+ * 设计目的：长 SQL 不再挤掉结果区。
+ *   - workspace（专注写）：max-height = 用户拖拽过的工作高度（默认 200px ≈ 10 行）
+ *   - compact（让位结果）：max-height = ~56px ≈ 2 行 + 渐隐遮罩 + "N 行 ↗" 徽章
+ *
+ * 切换规则（全自动，零手动）：
+ *   - 初始 / Esc / 执行成功 300ms 后 → compact
+ *   - focus / 用户输入（origin !== 'setValue'）/ 点击徽章 → workspace
+ *   - 程序写入（GUI builder setValue）不切换态，按"内容空 → workspace, 否则保持"决定
+ *
+ * 持久化：用户拖出来的 workspace 高度写到 localStorage（全局共用一份）。
+ */
+const SQL_EDITOR_STATE_STORAGE_KEY = 'aigo:sqlEditor:workspaceHeight';
+const SQL_EDITOR_DEFAULT_WORKSPACE_HEIGHT = 200;
+const SQL_EDITOR_MIN_HEIGHT = 80;
+const SQL_EDITOR_COMPACT_LINE_THRESHOLD = 2;
+
+function readPersistedWorkspaceHeight() {
+  try {
+    const raw = localStorage.getItem(SQL_EDITOR_STATE_STORAGE_KEY);
+    const v = raw ? parseInt(raw, 10) : NaN;
+    if (Number.isFinite(v) && v >= SQL_EDITOR_MIN_HEIGHT) return v;
+  } catch (e) { /* localStorage 不可用时静默走默认 */ }
+  return SQL_EDITOR_DEFAULT_WORKSPACE_HEIGHT;
+}
+
+function clampWorkspaceHeight(px) {
+  const maxByViewport = Math.max(
+    SQL_EDITOR_MIN_HEIGHT + 1,
+    Math.floor(window.innerHeight * 0.6)
+  );
+  const hardMax = Math.min(maxByViewport, 500);
+  return Math.min(Math.max(px, SQL_EDITOR_MIN_HEIGHT), hardMax);
+}
+
+function setupSqlEditorTwoState(tabId, editor, executeBtn) {
+  const wrapperEl = editor.getWrapperElement();
+  // .sql-input-wrapper → .unified-input-group
+  const group = wrapperEl.closest('.unified-input-group');
+  if (!group) return;
+
+  // 注入溢出徽章 + resize 手柄（一次性）
+  let badge = group.querySelector('.sql-overflow-badge');
+  if (!badge) {
+    badge = document.createElement('button');
+    badge.type = 'button';
+    badge.className = 'sql-overflow-badge';
+    badge.title = '展开 SQL 编辑器';
+    badge.innerHTML = '<span class="sql-overflow-badge-count">+0 行</span><span aria-hidden="true">↗</span>';
+    group.appendChild(badge);
+  }
+  let handle = group.querySelector('.sql-resize-handle');
+  if (!handle) {
+    handle = document.createElement('div');
+    handle.className = 'sql-resize-handle';
+    handle.title = '拖动调整高度（双击重置）';
+    group.appendChild(handle);
+  }
+
+  // 初始工作高度：从 localStorage 读，clamp 后写到 group 的 CSS 变量
+  const initialHeight = clampWorkspaceHeight(readPersistedWorkspaceHeight());
+  group.style.setProperty('--sql-workspace-height', initialHeight + 'px');
+
+  const SQL_EDITOR_COMPACT_HEIGHT = 56;
+  let currentState = null;
+  let autoCompactTimer = null;
+
+  function lineCount() { return editor.lineCount(); }
+
+  function updateOverflowBadge() {
+    const lines = lineCount();
+    const overflow = lines - SQL_EDITOR_COMPACT_LINE_THRESHOLD;
+    if (overflow > 0) {
+      badge.classList.add('is-visible');
+      const countEl = badge.querySelector('.sql-overflow-badge-count');
+      if (countEl) countEl.textContent = '+' + overflow + ' 行';
+    } else {
+      badge.classList.remove('is-visible');
+    }
+  }
+
+  function readWorkspaceHeightFromVar() {
+    const raw = getComputedStyle(group).getPropertyValue('--sql-workspace-height');
+    const v = parseInt(raw, 10);
+    return Number.isFinite(v) ? v : SQL_EDITOR_DEFAULT_WORKSPACE_HEIGHT;
+  }
+
+  /** 用 editor.setSize 控制高度，让 CM 自己处理 scrollbar 占位 /
+   *  最后一行可见性等内部细节（关键：避免 padding-bottom:50px 推走最后一行）。 */
+  function applyHeight(px) {
+    editor.setSize(null, px);
+  }
+
+  function applyState(next) {
+    if (next === currentState) return;
+    currentState = next;
+    group.setAttribute('data-sql-state', next);
+    const targetPx = next === 'workspace'
+      ? clampWorkspaceHeight(readWorkspaceHeightFromVar())
+      : SQL_EDITOR_COMPACT_HEIGHT;
+    applyHeight(targetPx);
+    // 切换瞬间触发一次 refresh 让 CM 立刻重新测量 viewport，
+    // 等 transition 结束后再 refresh 一次校准滚动位置 / 光标行高
+    editor.refresh();
+    window.setTimeout(() => { editor.refresh(); }, 240);
+  }
+
+  function toWorkspace() {
+    if (autoCompactTimer) {
+      window.clearTimeout(autoCompactTimer);
+      autoCompactTimer = null;
+    }
+    applyState('workspace');
+  }
+
+  function toCompact() {
+    if (autoCompactTimer) {
+      window.clearTimeout(autoCompactTimer);
+      autoCompactTimer = null;
+    }
+    applyState('compact');
+  }
+
+  function toCompactSoon(delay = 300) {
+    if (autoCompactTimer) window.clearTimeout(autoCompactTimer);
+    autoCompactTimer = window.setTimeout(() => {
+      autoCompactTimer = null;
+      // 用户在延时内回到编辑器（focus 已切回 group），就不强制收
+      if (!group.contains(document.activeElement)) {
+        applyState('compact');
+      }
+    }, delay);
+  }
+
+  // ─── 触发钩子 ─────────────────────────────────────────────
+  editor.on('focus', toWorkspace);
+
+  editor.on('change', (cm, change) => {
+    updateOverflowBadge();
+    // 区分用户输入 vs 程序 setValue：origin 为 'setValue' 说明是 GUI builder
+    // / loadTableData 写进来的，不强制展开，让用户决定何时看
+    if (change && change.origin && change.origin !== 'setValue') {
+      toWorkspace();
+    }
+  });
+
+  editor.on('keydown', (cm, e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      toCompact();
+      // 主动失焦，避免 focus 状态阻止 compact 视觉表现
+      try { cm.getInputField().blur(); } catch (err) { /* noop */ }
+    }
+  });
+
+  // 点击徽章 / compact 态点击编辑器任意位置 → 展开 + 把光标定位
+  badge.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    toWorkspace();
+    editor.focus();
+  });
+
+  // 执行按钮的成功 / 失败分支由 initTabSqlQuery 内的 click handler 直接调
+  // ownerTab.sqlEditorState.toCompact() / toWorkspace()，这里不挂全局 click 监听，
+  // 避免 invoke 慢于定时器导致的 race。
+
+  // ─── resize 手柄拖拽 + 持久化 ─────────────────────────────
+  let dragState = null;
+  handle.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = parseInt(
+      getComputedStyle(group).getPropertyValue('--sql-workspace-height'),
+      10
+    ) || initialHeight;
+    dragState = { startY, startH };
+    handle.classList.add('is-dragging');
+    document.body.classList.add('sql-resize-dragging');
+
+    const onMove = (ev) => {
+      if (!dragState) return;
+      const delta = ev.clientY - dragState.startY;
+      const next = clampWorkspaceHeight(dragState.startH + delta);
+      group.style.setProperty('--sql-workspace-height', next + 'px');
+      // 只在 workspace 态实时同步到编辑器；compact 态拖拽只更新偏好值，
+      // 下次切回 workspace 时由 applyState 读 CSS var 应用
+      if (currentState === 'workspace') {
+        applyHeight(next);
+      }
+    };
+    const onUp = () => {
+      const finalH = parseInt(
+        getComputedStyle(group).getPropertyValue('--sql-workspace-height'),
+        10
+      );
+      if (Number.isFinite(finalH)) {
+        try { localStorage.setItem(SQL_EDITOR_STATE_STORAGE_KEY, String(finalH)); }
+        catch (err) { /* localStorage 满 / 隐私模式：静默 */ }
+      }
+      dragState = null;
+      handle.classList.remove('is-dragging');
+      document.body.classList.remove('sql-resize-dragging');
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  });
+
+  handle.addEventListener('dblclick', () => {
+    const def = SQL_EDITOR_DEFAULT_WORKSPACE_HEIGHT;
+    group.style.setProperty('--sql-workspace-height', def + 'px');
+    try { localStorage.setItem(SQL_EDITOR_STATE_STORAGE_KEY, String(def)); }
+    catch (err) { /* noop */ }
+    if (currentState === 'workspace') applyHeight(def);
+  });
+
+  // ─── 初始态决定 ───────────────────────────────────────────
+  // 让 CM 先把 textarea 的初值同步进来再判定
+  window.setTimeout(() => {
+    updateOverflowBadge();
+    const hasContent = editor.getValue().trim().length > 0;
+    applyState(hasContent ? 'compact' : 'workspace');
+  }, 0);
+
+  // 暴露给 tab 对象，供 execute click handler 在成功 / 失败分支显式切换
+  const ownerTab = tabs.find(t => t.id === tabId);
+  if (ownerTab) {
+    ownerTab.sqlEditorState = {
+      toWorkspace,
+      toCompact,
+      toCompactSoon
+    };
+  }
+}
+
 function initTabSqlQuery(tabId, queryType = 'mysql') {
   const executeBtn = document.getElementById(tabId + '_executeSqlBtn');
   const historyBtn = document.getElementById(tabId + '_historySqlBtn');
@@ -2915,8 +3159,9 @@ function initTabSqlQuery(tabId, queryType = 'mysql') {
     autoCloseBrackets: true,
     matchBrackets: true,
     showHint: queryType !== 'redis',
-    viewportMargin: Infinity,
-    scrollbarStyle: 'null',
+    // viewportMargin 用默认值（10），长 SQL 走虚拟化，不再一次性渲染所有行。
+    // scrollbarStyle 用默认 native，配合外层 .unified-input-group 的 max-height，
+    // 让长 SQL 在 wrapper 内部纵向滚动。
     gutters: [],
     hintOptions: {
       completeSingle: false,
@@ -2941,7 +3186,8 @@ function initTabSqlQuery(tabId, queryType = 'mysql') {
     }
   });
   
-  editor.setSize(null, 'auto');
+  // 不在这里 setSize——setupSqlEditorTwoState 在 init 末尾会按状态调
+  // editor.setSize(null, targetPx)，由它统一控制高度（含两态切换、resize 拖拽）。
   
   // 把 editor 实例绑到对应 tab，便于 GUI 构建器 / loadTableData 等定位到本 tab 的编辑器
   const ownerTab = tabs.find(t => t.id === tabId);
@@ -3066,15 +3312,7 @@ function initTabSqlQuery(tabId, queryType = 'mysql') {
     }
   });
   
-  editor.on('change', function() {
-    const lineCount = editor.lineCount();
-    const lineHeight = 20;
-    const padding = 16;
-    let newHeight = Math.max(36, lineCount * lineHeight + padding);
-    if (newHeight > 200) newHeight = 200;
-    editor.getWrapperElement().style.height = newHeight + 'px';
-    editor.refresh();
-  });
+  setupSqlEditorTwoState(tabId, editor, executeBtn);
   
   function getHistoryKey() {
     const activeTab = tabs.find(t => t.id === tabId);
@@ -3238,6 +3476,9 @@ function initTabSqlQuery(tabId, queryType = 'mysql') {
       
       addToHistory(sql);
       
+      // 执行成功：300ms 后让 SQL 编辑器收起，把空间让给结果区
+      activeTab.sqlEditorState?.toCompactSoon(300);
+      
     } catch (error) {
       console.error('查询失败:', error);
       const errText = String(error);
@@ -3253,6 +3494,8 @@ function initTabSqlQuery(tabId, queryType = 'mysql') {
           { variant: 'error' }
         );
       }
+      // 执行失败：保持 / 切回 workspace，让用户能看到完整 SQL 方便改
+      activeTab.sqlEditorState?.toWorkspace();
     } finally {
       _executing = false;
       executeBtn.disabled = false;
