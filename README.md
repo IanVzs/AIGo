@@ -362,15 +362,16 @@ make set-version VERSION=1.2.3 # 一键同步到 Cargo.toml / package.json / tau
 
 ## 配置文件存哪儿？
 
-aigo 不会污染应用安装目录，所有配置都放在 **用户数据目录** 下：
+aigo 不会污染应用安装目录，按 XDG Base Directory 规范把"书签"和"书"物理分开：
 
-| 平台 | 默认路径 |
-|------|----------|
-| Linux | `~/.local/share/ai-go/` |
-| macOS | `~/Library/Application Support/ai-go/` |
-| Windows | `%LOCALAPPDATA%\ai-go\` |
+| 概念 | Linux | macOS | Windows |
+|------|-------|-------|---------|
+| **书签（记录数据放哪儿）** | `~/.config/ai-go/config.json` | 系统 config dir | 系统 config dir |
+| **书（用户数据）默认位置** | `~/.local/share/ai-go/` | `~/Library/Application Support/ai-go/` | `%LOCALAPPDATA%\ai-go\` |
 
-里面的文件：
+书签位置永远固定，只记录"当前数据目录指向哪里"，永不参与迁移。数据目录可以在"设置 → 选择目录"里改到任意合法位置。
+
+数据目录里的文件：
 
 | 文件 | 内容 |
 |------|------|
@@ -380,9 +381,23 @@ aigo 不会污染应用安装目录，所有配置都放在 **用户数据目录
 | `chat_sessions.json` | 聊天对话历史（多轮上下文 / 归档状态） |
 | `agent_settings.json` | Chat Agent 审批策略、可信目录、Skill 目录、MCP server、永久信任 |
 | `fields_*.json` | 各表字段说明配置 |
-| 其它 `.json` | SQL 历史记录、各工具的状态 |
+| `redis_virtual_dbs.json` | Redis 虚拟库定义 |
+| `api_test_data.json` | 接口测试用例缓存 |
+| 其它 `.json` | SQL 历史记录、pinned history 等 |
 
-**这个目录可以在设置里改**——改完支持"迁移"（把所有 json/jsonl 搬到新目录）或"不迁移"（新目录从空开始）。
+### 迁移的四层防线
+
+在"设置 → 选择目录"改数据目录时走三步流程：**文件选择 → 安全性校验 → 只读预览 → 用户确认迁移**。四层防线（跟 py-muti-scrcpy 同一套算法）：
+
+- **层 1｜目标黑名单**：系统根、`~/`、`~/.config` / `~/.local` 等 XDG 顶层、开发项目根目录（含 `package.json` / `.git` / `Cargo.toml` / `pyproject.toml` / `node_modules` / `go.mod` / `pom.xml`）一律拒绝。
+- **层 2｜嵌套关系**：源和目标存在父子关系时拒绝。
+- **层 3｜源==目标**：resolve 后相等直接 noop 返回。
+- **层 4｜分类识别**：三档语义——
+    - `known`：顶层 `.json` / `.jsonl` 文件（aigo 认识的数据结构）
+    - `hidden`（以 `.` 开头，如 `.DS_Store` / `.git`）：**永不迁移**，仅在预览里列出让你知道
+    - `unknown`（其它一切）：默认不动，勾选"连不认识的也一起迁"才搬，且**只搬顶层文件**——unknown 里的子目录结构未知，不递归展开，如需搬迁请手工 `mv`（跟 py-muti-scrcpy 项目的策略保持一致）
+
+后端实现见 [`src-tauri/src/commands/config.rs`](src-tauri/src/commands/config.rs) 里的 `check_data_dir_safety` / `preview_data_migration` / `migrate_data_files`（Tauri command），前端 UI 在 [`src/js/settings/data-directory.js`](src/js/settings/data-directory.js)。同一套算法在 py-muti-scrcpy 项目（Python）里也有一份对齐实现：`automation/storage.py`。两个项目做的都是"迁数据目录"，不该维护两套逻辑。
 
 ---
 

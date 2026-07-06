@@ -47,6 +47,8 @@ pub fn run() {
             commands::set_data_directory,
             commands::migrate_data_files,
             commands::get_data_files_info,
+            commands::check_data_dir_safety,
+            commands::preview_data_migration,
             // 接口测试数据命令
             commands::save_api_test_data,
             commands::load_api_test_data,

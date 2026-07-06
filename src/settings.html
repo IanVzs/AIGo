@@ -245,6 +245,83 @@
         opacity: 0.9;
       }
 
+      /* 迁移预览 modal 扩展样式：更宽、支持列表、复选框 */
+      .migrate-modal-content-wide {
+        max-width: 680px;
+        width: 90%;
+      }
+
+      .migrate-modal-summary {
+        background: var(--bg-tertiary);
+        border-radius: 8px;
+        padding: 12px 16px;
+        margin-bottom: 16px;
+        font-size: 13px;
+        color: var(--text-secondary);
+        line-height: 1.7;
+      }
+      .migrate-modal-summary strong { color: var(--text-primary); }
+      .migrate-modal-summary code {
+        background: var(--bg-secondary);
+        padding: 2px 6px;
+        border-radius: 4px;
+        font-size: 12px;
+      }
+      .migrate-modal-summary .risky { color: var(--accent-warning, #d97706); }
+
+      .migrate-modal-detail {
+        max-height: 220px;
+        overflow-y: auto;
+        background: var(--bg-tertiary);
+        border-radius: 8px;
+        padding: 10px 14px;
+        margin-bottom: 12px;
+        font-size: 12px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        line-height: 1.7;
+      }
+      .migrate-modal-section-title {
+        font-weight: 600;
+        color: var(--text-primary);
+        margin-top: 6px;
+      }
+      .migrate-modal-section-title:first-child { margin-top: 0; }
+      .migrate-modal-item-known { color: var(--text-secondary); }
+      .migrate-modal-item-unknown { color: var(--accent-warning, #d97706); }
+      .migrate-modal-item-hidden { color: var(--text-secondary); opacity: 0.55; }
+      .migrate-modal-empty {
+        color: var(--text-muted);
+        font-style: italic;
+      }
+
+      .migrate-modal-checkbox {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        margin-bottom: 16px;
+        font-size: 13px;
+        color: var(--text-secondary);
+        cursor: pointer;
+      }
+      .migrate-modal-checkbox input[type="checkbox"] {
+        margin-top: 2px;
+        cursor: pointer;
+      }
+      .migrate-modal-checkbox[data-disabled="true"] {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+
+      .migrate-modal-btn-warning {
+        background: var(--bg-tertiary);
+        border: 1px solid var(--border-color);
+        color: var(--text-primary);
+      }
+      .migrate-modal-btn:disabled {
+        opacity: 0.4;
+        cursor: not-allowed;
+      }
+
       /* ========== AI 模型管理（参考 langchain admin） ========== */
       .ai-shell { display: flex; flex-direction: column; gap: 16px; width: 100%; }
 

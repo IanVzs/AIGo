@@ -1,11 +1,14 @@
 /**
- * 数据存储目录：读取当前目录、统计信息、选择新目录、迁移弹窗。
+ * 数据存储目录：三步流程 —— 选目录 → 安全性校验 → 迁移预览 → 执行。
  *
- * 暴露给 HTML onclick 的全局函数：
- *   - selectDataDirectory()
- *   - confirmMigrate(newDir, btn)
- *   - confirmNoMigrate(newDir, btn)
+ * 与 py-muti-scrcpy (Python) 的 automation/storage.py 保持算法一致：
+ *   [层 1] 目标黑名单：check_data_dir_safety 拦系统根 / 用户 home /
+ *          XDG 顶层 / 开发目录
+ *   [层 2] 源与目标嵌套：preview_data_migration 的 nesting_error
+ *   [层 3] 源==目标：后端 migrate_data_files 直接 noop
+ *   [层 4] 分类识别：默认只搬 known (.json/.jsonl)，勾选后一并搬 unknown
  *
+ * 全局函数：selectDataDirectory()（HTML 里被 onclick 引用）
  * 初始化入口：SettingsDataDirectory.init()
  */
 (function (global) {
@@ -14,18 +17,27 @@
   var currentDataDir = '';
 
   function formatBytes(bytes) {
-    if (bytes === 0) return '0 B';
+    if (!bytes || bytes === 0) return '0 B';
     var k = 1024;
     var sizes = ['B', 'KB', 'MB', 'GB'];
     var i = Math.floor(Math.log(bytes) / Math.log(k));
     return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
   }
 
+  function escapeHtml(s) {
+    if (s === null || s === undefined) return '';
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   async function loadDataStats() {
     try {
       var invoke = SettingsTauri.getApi().invoke;
       var info = await invoke('get_data_files_info');
-
       var historyCount = info.historyCount || 0;
       var fieldsCount = info.fieldsCount || 0;
       var dbConnectionsCount = info.dbConnectionsCount || 0;
@@ -57,119 +69,272 @@
     }
   }
 
+  /**
+   * 选目录主入口：三步走。
+   */
   async function selectDataDirectory() {
+    var api;
     try {
-      var dialogOpen = SettingsTauri.getApi().dialogOpen;
-      var selected = await dialogOpen({
+      api = SettingsTauri.getApi();
+      var selected = await api.dialogOpen({
         directory: true,
         multiple: false,
-        defaultPath: currentDataDir
+        defaultPath: currentDataDir,
       });
+      if (!selected || selected === currentDataDir) return;
 
-      if (selected && selected !== currentDataDir) {
-        showMigrateModal(selected);
+      // 层 1：目标安全性校验
+      var safety = await api.invoke('check_data_dir_safety', { path: selected });
+      if (safety.level === 'forbidden') {
+        await showAlertModal('无法作为数据目录', safety.message, 'error');
+        return;
       }
+      if (safety.level === 'risky') {
+        var ok = await showConfirmModal(
+          '目录里已有其他内容',
+          safety.message + '\n\n你确定要把它当 aigo 的数据目录吗？（原有文件不会被删除）',
+        );
+        if (!ok) return;
+      }
+
+      // 层 2 & 4：跑一次只读预览
+      var preview = await api.invoke('preview_data_migration', {
+        oldDir: currentDataDir,
+        newDir: selected,
+      });
+      if (preview.nesting_error) {
+        await showAlertModal('无法迁移', preview.nesting_error, 'error');
+        return;
+      }
+
+      showPreviewModal(preview);
     } catch (error) {
       console.error('选择目录失败:', error);
+      await showAlertModal('出错', String(error), 'error');
     }
   }
 
-  function showMigrateModal(newDir) {
+  /**
+   * 迁移预览 modal —— 展示要迁的 / 不认识的，让用户明确点【迁移】。
+   */
+  function showPreviewModal(preview) {
+    var known = preview.known || [];
+    var unknown = preview.unknown || [];
+    var hidden = preview.hidden || [];
+    var totalKnown = preview.known_total_size || 0;
+    var totalUnknown = preview.unknown_total_size || 0;
+
+    // 汇总
+    var summaryHtml =
+      '<div><strong>源目录：</strong><code>' + escapeHtml(preview.old_dir) + '</code></div>' +
+      '<div><strong>目标目录：</strong><code>' + escapeHtml(preview.new_dir) + '</code></div>' +
+      '<div style="margin-top:8px;">' +
+        '<strong>aigo 认识的：</strong>' + known.length + ' 项，约 ' + formatBytes(totalKnown) +
+      '</div>';
+    if (unknown.length > 0) {
+      summaryHtml +=
+        '<div class="risky"><strong>不认识的：</strong>' + unknown.length +
+        ' 项，约 ' + formatBytes(totalUnknown) + '</div>';
+    } else {
+      summaryHtml += '<div><strong>不认识的：</strong>无</div>';
+    }
+    if (hidden.length > 0) {
+      summaryHtml +=
+        '<div style="opacity:0.7;"><strong>隐藏项：</strong>' + hidden.length +
+        ' 项（迁移一律跳过）</div>';
+    }
+
+    // 详情列表
+    var detailHtml = '';
+    if (known.length > 0) {
+      detailHtml += '<div class="migrate-modal-section-title">要迁的东西</div>';
+      known.forEach(function (item) {
+        detailHtml +=
+          '<div class="migrate-modal-item-known">' +
+          '  [' + escapeHtml(item.kind) + '] ' + escapeHtml(item.name) +
+          '  <span style="opacity:0.6;">(' + formatBytes(item.size) + ')</span>' +
+          '</div>';
+      });
+    }
+    if (unknown.length > 0) {
+      detailHtml += '<div class="migrate-modal-section-title" style="margin-top:10px;">不认识的东西（默认不迁）</div>';
+      unknown.forEach(function (item) {
+        detailHtml +=
+          '<div class="migrate-modal-item-unknown">' +
+          '  [' + escapeHtml(item.kind) + '] ' + escapeHtml(item.name) +
+          '  <span style="opacity:0.6;">(' + formatBytes(item.size) + ')</span>' +
+          '</div>';
+      });
+    }
+    if (hidden.length > 0) {
+      detailHtml += '<div class="migrate-modal-section-title" style="margin-top:10px;">隐藏项（永不迁移，仅列出）</div>';
+      hidden.forEach(function (item) {
+        detailHtml +=
+          '<div class="migrate-modal-item-hidden">' +
+          '  [' + escapeHtml(item.kind) + '] ' + escapeHtml(item.name) +
+          '  <span style="opacity:0.6;">(' + formatBytes(item.size) + ')</span>' +
+          '</div>';
+      });
+    }
+    if (!detailHtml) {
+      detailHtml = '<div class="migrate-modal-empty">（源目录空，没有需要迁移的东西）</div>';
+    }
+
+    var canMigrate = known.length > 0 || unknown.length > 0;
+    var unknownDisabled = unknown.length === 0 ? 'disabled' : '';
+    var checkboxDisabledAttr = unknown.length === 0 ? 'data-disabled="true"' : '';
+
     var modal = document.createElement('div');
     modal.className = 'migrate-modal';
     modal.innerHTML =
-      '<div class="migrate-modal-content">' +
-        '<div class="migrate-modal-title">迁移配置文件</div>' +
-        '<div class="migrate-modal-text">' +
-          '您选择了新的存储目录：<br>' +
-          '<strong>' + newDir + '</strong><br><br>' +
-          '是否将现有配置文件迁移到新目录？<br>' +
-          '<span style="color: var(--text-muted); font-size: 12px;">' +
-          '（SQL 历史、字段配置、数据库连接、AI 模型配置与指标日志将一同迁移）' +
-          '</span>' +
-        '</div>' +
+      '<div class="migrate-modal-content migrate-modal-content-wide">' +
+        '<div class="migrate-modal-title">确认迁移</div>' +
+        '<div class="migrate-modal-summary">' + summaryHtml + '</div>' +
+        '<div class="migrate-modal-detail">' + detailHtml + '</div>' +
+        '<label class="migrate-modal-checkbox" ' + checkboxDisabledAttr + '>' +
+          '<input type="checkbox" id="migrate-include-unknown" ' + unknownDisabled + '>' +
+          '<span>把"不认识的东西"也一起迁（默认不勾——这些可能是你手工放进去的其他文件；unknown 里的子目录不会递归展开，只搬顶层文件）</span>' +
+        '</label>' +
         '<div class="migrate-modal-buttons">' +
-          '<button class="migrate-modal-btn migrate-modal-btn-cancel" onclick="this.closest(\'.migrate-modal\').remove()">' +
-            '取消' +
-          '</button>' +
-          '<button class="migrate-modal-btn migrate-modal-btn-confirm" onclick="confirmMigrate(\'' + newDir + '\', this)">' +
-            '迁移并保存' +
-          '</button>' +
-          '<button class="migrate-modal-btn migrate-modal-btn-confirm" style="background: var(--bg-tertiary); color: var(--text-primary);" onclick="confirmNoMigrate(\'' + newDir + '\', this)">' +
-            '不迁移，仅更改目录' +
-          '</button>' +
+          '<button class="migrate-modal-btn migrate-modal-btn-cancel" data-action="cancel">取消</button>' +
+          '<button class="migrate-modal-btn migrate-modal-btn-warning" data-action="switch-only">只切换目录不迁数据</button>' +
+          '<button class="migrate-modal-btn migrate-modal-btn-confirm" data-action="migrate" ' +
+            (canMigrate ? '' : 'disabled') + '>迁移数据 + 切换目录</button>' +
         '</div>' +
       '</div>';
+
     document.body.appendChild(modal);
 
-    modal.addEventListener('click', function (e) {
-      if (e.target === modal) {
-        modal.remove();
-      }
+    // 点背景不关（避免误触发销毁）——只走按钮
+    modal.querySelector('[data-action="cancel"]').addEventListener('click', function () {
+      modal.remove();
+    });
+    modal.querySelector('[data-action="switch-only"]').addEventListener('click', function () {
+      doSwitchOnly(preview.new_dir, modal);
+    });
+    modal.querySelector('[data-action="migrate"]').addEventListener('click', function () {
+      var includeUnknown = false;
+      var chk = modal.querySelector('#migrate-include-unknown');
+      if (chk && !chk.disabled) includeUnknown = chk.checked;
+      doMigrate(preview.new_dir, includeUnknown, modal);
     });
   }
 
-  async function confirmMigrate(newDir, btn) {
-    btn.disabled = true;
-    btn.textContent = '迁移中...';
-
+  async function doMigrate(newDir, includeUnknown, modal) {
+    var btn = modal.querySelector('[data-action="migrate"]');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '迁移中...';
+    }
     try {
       var invoke = SettingsTauri.getApi().invoke;
       var oldDir = currentDataDir;
-
       var migratedCount = await invoke('migrate_data_files', {
         oldDir: oldDir,
-        newDir: newDir
+        newDir: newDir,
+        migrateUnknown: includeUnknown,
       });
-
       await invoke('set_data_directory', { newDir: newDir });
-
       currentDataDir = newDir;
       document.getElementById('data-directory-input').value = newDir;
       await loadDataStats();
-
       if (global.SettingsAI && typeof global.SettingsAI.refresh === 'function') {
         global.SettingsAI.refresh();
       }
-
-      btn.closest('.migrate-modal').remove();
-      alert('迁移完成！已迁移 ' + migratedCount + ' 个配置文件到新目录。');
+      modal.remove();
+      await showAlertModal(
+        '迁移完成',
+        '已迁移 ' + migratedCount + ' 个文件到新目录：\n' + newDir,
+        'info',
+      );
     } catch (error) {
       console.error('迁移失败:', error);
-      btn.disabled = false;
-      btn.textContent = '迁移并保存';
-      alert('迁移失败: ' + error);
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '迁移数据 + 切换目录';
+      }
+      await showAlertModal('迁移失败', String(error), 'error');
     }
   }
 
-  async function confirmNoMigrate(newDir, btn) {
-    btn.disabled = true;
-
+  async function doSwitchOnly(newDir, modal) {
+    var btn = modal.querySelector('[data-action="switch-only"]');
+    if (btn) btn.disabled = true;
     try {
       var invoke = SettingsTauri.getApi().invoke;
       await invoke('set_data_directory', { newDir: newDir });
-
       currentDataDir = newDir;
       document.getElementById('data-directory-input').value = newDir;
       await loadDataStats();
-
       if (global.SettingsAI && typeof global.SettingsAI.refresh === 'function') {
         global.SettingsAI.refresh();
       }
-
-      btn.closest('.migrate-modal').remove();
+      modal.remove();
     } catch (error) {
       console.error('设置目录失败:', error);
-      btn.disabled = false;
-      alert('设置目录失败: ' + error);
+      if (btn) btn.disabled = false;
+      await showAlertModal('设置目录失败', String(error), 'error');
     }
   }
 
+  /**
+   * 通用 alert modal（返回 Promise，方便用 await）。
+   */
+  function showAlertModal(title, message, kind) {
+    return new Promise(function (resolve) {
+      var modal = document.createElement('div');
+      modal.className = 'migrate-modal';
+      var color = kind === 'error' ? 'var(--text-danger, #c00)' : 'var(--text-primary)';
+      modal.innerHTML =
+        '<div class="migrate-modal-content">' +
+          '<div class="migrate-modal-title" style="color:' + color + ';">' + escapeHtml(title) + '</div>' +
+          '<div class="migrate-modal-text" style="white-space:pre-wrap;">' + escapeHtml(message) + '</div>' +
+          '<div class="migrate-modal-buttons">' +
+            '<button class="migrate-modal-btn migrate-modal-btn-confirm" data-action="ok">确定</button>' +
+          '</div>' +
+        '</div>';
+      document.body.appendChild(modal);
+      modal.querySelector('[data-action="ok"]').addEventListener('click', function () {
+        modal.remove();
+        resolve();
+      });
+    });
+  }
+
+  /**
+   * 通用 confirm modal（返回 Promise<boolean>）。
+   * 默认焦点在"取消"，避免误按 Enter 触发破坏性操作。
+   */
+  function showConfirmModal(title, message) {
+    return new Promise(function (resolve) {
+      var modal = document.createElement('div');
+      modal.className = 'migrate-modal';
+      modal.innerHTML =
+        '<div class="migrate-modal-content">' +
+          '<div class="migrate-modal-title">' + escapeHtml(title) + '</div>' +
+          '<div class="migrate-modal-text" style="white-space:pre-wrap;">' + escapeHtml(message) + '</div>' +
+          '<div class="migrate-modal-buttons">' +
+            '<button class="migrate-modal-btn migrate-modal-btn-cancel" data-action="cancel">取消</button>' +
+            '<button class="migrate-modal-btn migrate-modal-btn-warning" data-action="ok">继续</button>' +
+          '</div>' +
+        '</div>';
+      document.body.appendChild(modal);
+      var cancelBtn = modal.querySelector('[data-action="cancel"]');
+      cancelBtn.focus();
+      cancelBtn.addEventListener('click', function () {
+        modal.remove();
+        resolve(false);
+      });
+      modal.querySelector('[data-action="ok"]').addEventListener('click', function () {
+        modal.remove();
+        resolve(true);
+      });
+    });
+  }
+
   global.selectDataDirectory = selectDataDirectory;
-  global.confirmMigrate = confirmMigrate;
-  global.confirmNoMigrate = confirmNoMigrate;
 
   global.SettingsDataDirectory = {
-    init: loadDataDirectory
+    init: loadDataDirectory,
   };
 })(window);
