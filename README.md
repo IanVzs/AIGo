@@ -340,6 +340,7 @@ aigo 的所有"品牌字段"集中在两个文件，改它们就行：
 | `identifier` | 应用唯一 ID，影响系统数据目录 |
 | `app.windows[0].title` | 窗口标题 |
 | `bundle.targets` | 打哪些安装包 |
+| `bundle.category` | `.desktop` 的 `Categories=`，KDE 应用菜单分类（开发类用 `DeveloperTool`） |
 
 改完之后：
 
