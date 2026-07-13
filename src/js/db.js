@@ -2908,19 +2908,19 @@ async function loadTableData(connectionId, dbName, tableName, tabId) {
  *
  * 设计目的：长 SQL 不再挤掉结果区。
  *   - workspace（专注写）：max-height = 用户拖拽过的工作高度（默认 200px ≈ 10 行）
- *   - compact（让位结果）：max-height = ~56px ≈ 2 行 + 渐隐遮罩 + "N 行 ↗" 徽章
+ *   - compact（让位结果）：贴合内容高度，封顶 ~56px；内容超出则加渐隐遮罩 + "N 行 ↗" 徽章
+ *     （短 SQL 收起后不再是固定 56px 空盒子，而是刚好包住内容）
  *
  * 切换规则（全自动，零手动）：
- *   - 初始 / Esc / 执行成功 300ms 后 → compact
+ *   - 初始 / Esc / 编辑器失焦（focus 离开 SQL 编辑器）/ 执行成功后 → compact
  *   - focus / 用户输入（origin !== 'setValue'）/ 点击徽章 → workspace
- *   - 程序写入（GUI builder setValue）不切换态，按"内容空 → workspace, 否则保持"决定
+ *   - 程序写入（GUI builder setValue）不切换态：compact 时按新内容重新贴合高度
  *
  * 持久化：用户拖出来的 workspace 高度写到 localStorage（全局共用一份）。
  */
 const SQL_EDITOR_STATE_STORAGE_KEY = 'aigo:sqlEditor:workspaceHeight';
 const SQL_EDITOR_DEFAULT_WORKSPACE_HEIGHT = 200;
 const SQL_EDITOR_MIN_HEIGHT = 80;
-const SQL_EDITOR_COMPACT_LINE_THRESHOLD = 2;
 
 function readPersistedWorkspaceHeight() {
   try {
@@ -2972,15 +2972,36 @@ function setupSqlEditorTwoState(tabId, editor, executeBtn) {
   let currentState = null;
   let autoCompactTimer = null;
 
-  function lineCount() { return editor.lineCount(); }
+  /** SQL 内容实际占用的高度（含折行），由 CM 的高度树测量，与当前框高无关。
+   *  注意不能用 getScrollInfo().height：框比内容高时 scrollHeight 会被夹到框高
+   *  （收起瞬间框还停在 workspace 的 200px），会把 1 行 SQL 误判成需要 56px。
+   *  heightAtLine(lineCount, 'local') 越界会 clamp 到末行并返回文档底部 = 内容真高
+   *  （已含顶部 padding），再补一份底部 padding。 */
+  function measureContentHeight() {
+    const SQL_EDITOR_LINES_PADDING = 4; // .CodeMirror-lines 底部内边距
+    return Math.ceil(
+      editor.heightAtLine(editor.lineCount(), 'local') + SQL_EDITOR_LINES_PADDING
+    );
+  }
+
+  /** compact 态目标高度：贴合内容，但封顶在 compact 上限。 */
+  function compactTargetHeight() {
+    return Math.min(measureContentHeight(), SQL_EDITOR_COMPACT_HEIGHT);
+  }
 
   function updateOverflowBadge() {
-    const lines = lineCount();
-    const overflow = lines - SQL_EDITOR_COMPACT_LINE_THRESHOLD;
-    if (overflow > 0) {
+    const hiddenPx = measureContentHeight() - SQL_EDITOR_COMPACT_HEIGHT;
+    const overflow = hiddenPx > 1;
+    group.classList.toggle('sql-has-overflow', overflow);
+    if (overflow) {
       badge.classList.add('is-visible');
       const countEl = badge.querySelector('.sql-overflow-badge-count');
-      if (countEl) countEl.textContent = '+' + overflow + ' 行';
+      if (countEl) {
+        // 按可视行高换算被折叠掉的行数，折行的长行也能算准
+        const lineH = editor.defaultTextHeight() || 18;
+        const hiddenRows = Math.max(1, Math.round(hiddenPx / lineH));
+        countEl.textContent = '+' + hiddenRows + ' 行';
+      }
     } else {
       badge.classList.remove('is-visible');
     }
@@ -3004,7 +3025,7 @@ function setupSqlEditorTwoState(tabId, editor, executeBtn) {
     group.setAttribute('data-sql-state', next);
     const targetPx = next === 'workspace'
       ? clampWorkspaceHeight(readWorkspaceHeightFromVar())
-      : SQL_EDITOR_COMPACT_HEIGHT;
+      : compactTargetHeight();
     applyHeight(targetPx);
     // 切换瞬间触发一次 refresh 让 CM 立刻重新测量 viewport，
     // 等 transition 结束后再 refresh 一次校准滚动位置 / 光标行高
@@ -3042,12 +3063,28 @@ function setupSqlEditorTwoState(tabId, editor, executeBtn) {
   // ─── 触发钩子 ─────────────────────────────────────────────
   editor.on('focus', toWorkspace);
 
+  // 失焦即收起：焦点离开 SQL 编辑器就贴合内容 compact，不必等执行完
+  editor.on('blur', () => {
+    // 拖 resize 手柄会让编辑器短暂失焦，拖拽期间别收
+    if (document.body.classList.contains('sql-resize-dragging')) return;
+    // 延一拍再判：焦点可能只是转到自动补全弹层，hasFocus 仍为 true
+    window.setTimeout(() => {
+      if (editor.hasFocus()) return;
+      if (document.body.classList.contains('sql-resize-dragging')) return;
+      toCompact();
+    }, 0);
+  });
+
   editor.on('change', (cm, change) => {
     updateOverflowBadge();
     // 区分用户输入 vs 程序 setValue：origin 为 'setValue' 说明是 GUI builder
     // / loadTableData 写进来的，不强制展开，让用户决定何时看
     if (change && change.origin && change.origin !== 'setValue') {
       toWorkspace();
+    } else if (currentState === 'compact') {
+      // 程序写入且当前收起：按新内容重新贴合 compact 高度
+      applyHeight(compactTargetHeight());
+      editor.refresh();
     }
   });
 
