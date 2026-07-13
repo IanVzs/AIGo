@@ -7,8 +7,36 @@ pub mod utils;
 
 use commands::init_config;
 
+/// Removes the appmenu GTK module from GTK_MODULES before GTK initializes.
+///
+/// Many Linux desktop sessions (Ubuntu/Unity heritage) inject
+/// `appmenu-gtk-module` into GTK_MODULES for a global app menu, but distros
+/// like Fedora don't ship it, so GTK logs a noisy
+/// `Failed to load module "appmenu-gtk-module"` warning at startup. The module
+/// never loads anyway, so stripping it only removes the warning, not behavior.
+#[cfg(target_os = "linux")]
+fn strip_appmenu_gtk_module() {
+    let Ok(modules) = std::env::var("GTK_MODULES") else { return };
+    if !modules.contains("appmenu-gtk-module") {
+        return;
+    }
+    let filtered: Vec<&str> = modules
+        .split(':')
+        .filter(|m| !m.is_empty() && !m.contains("appmenu-gtk-module"))
+        .collect();
+    if filtered.is_empty() {
+        std::env::remove_var("GTK_MODULES");
+    } else {
+        std::env::set_var("GTK_MODULES", filtered.join(":"));
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Must run before Tauri/GTK initializes the event loop (see fn docs).
+    #[cfg(target_os = "linux")]
+    strip_appmenu_gtk_module();
+
     init_config();
     crate::ai::init_ai();
 
