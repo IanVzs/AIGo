@@ -22,6 +22,11 @@ macro_rules! log {
 // 超出时后端早停，前端显示「已截断」提示。
 const QUERY_ROW_CAP: usize = 5000;
 
+// 翻页时附带的 COUNT(*) 只是为了显示总行数/总页数，不是主数据。
+// 大表上 COUNT 可能几分钟甚至更久，这里给它一个 5 秒的服务端执行上限：
+// 超时后由数据库自己中断该查询（释放连接），前端退化为「不显示精确总数」。
+const COUNT_TIMEOUT_MS: u32 = 5000;
+
 /// 用户命令已成功拿到健康连接时，同步前端离线标记。
 ///
 /// 后台 probe 判 dead 后会跳过该连接；如果用户稍后执行 SQL 时直接新建连接成功，
@@ -814,7 +819,13 @@ pub async fn execute_sql_paged(
             "SELECT * FROM ({}) AS `_aigo_paged` LIMIT {} OFFSET {}",
             cleaned, limit, offset
         );
-        let count_sql = format!("SELECT COUNT(*) FROM ({}) AS `_aigo_cnt`", cleaned);
+        // MAX_EXECUTION_TIME 优化器提示：让 MySQL 在 5 秒后自行中断这条 COUNT，
+        // 返回错误由下面的 .ok() 吞掉，退化为不显示精确总数。写在注释式提示里，
+        // 不支持该提示的引擎（如部分 Lindorm）会直接忽略而非报错。
+        let count_sql = format!(
+            "SELECT /*+ MAX_EXECUTION_TIME({}) */ COUNT(*) FROM ({}) AS `_aigo_cnt`",
+            COUNT_TIMEOUT_MS, cleaned
+        );
 
         let rows: Vec<mysql::Row> = conn
             .query(data_sql)
@@ -850,11 +861,16 @@ pub async fn execute_sql_paged(
         let data = pg_simple_rows_to_json(&msgs);
         let data_len = data.len();
 
+        // statement_timeout 只限定这条 COUNT：超过 5 秒 PG 自行中断，query_one 返回
+        // 错误被 .ok() 吞掉，退化为不显示精确总数。连接来自池子会被复用，用完后
+        // 无论成功与否都重置回 0（默认无上限），避免污染后续查询。
+        let _ = client.batch_execute(&format!("SET statement_timeout = {}", COUNT_TIMEOUT_MS));
         let total_opt = client
             .query_one(count_sql.as_str(), &[])
             .ok()
             .and_then(|r| r.try_get::<_, i64>(0).ok())
             .map(|n| n as usize);
+        let _ = client.batch_execute("SET statement_timeout = 0");
 
         Ok(TableDataResponse {
             table_name: "query_result".to_string(),
