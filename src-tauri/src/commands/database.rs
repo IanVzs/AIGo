@@ -22,10 +22,14 @@ macro_rules! log {
 // 超出时后端早停，前端显示「已截断」提示。
 const QUERY_ROW_CAP: usize = 5000;
 
-// 翻页时附带的 COUNT(*) 只是为了显示总行数/总页数，不是主数据。
-// 大表上 COUNT 可能几分钟甚至更久，这里给它一个 5 秒的服务端执行上限：
-// 超时后由数据库自己中断该查询（释放连接），前端退化为「不显示精确总数」。
-const COUNT_TIMEOUT_MS: u32 = 5000;
+// 总行数/总页数只是辅助信息，不是主数据。大表 COUNT(*) 全表扫描可能几分钟甚至
+// 更久，因此不再在打开表 / 翻页的主流程里同步跑，而是由前端在数据渲染完成后单独
+// 通过 count_sql_rows 后台统计。这里是后台统计的服务端执行上限（10 分钟）：超时后
+// 数据库自行中断该查询、释放连接，前端保持「未知总数」。
+const COUNT_BG_TIMEOUT_MS: u32 = 600_000;
+// 后台 COUNT 可能长时间不返回数据；把该连接的 net 读写超时放宽到比 10 分钟多一点，
+// 让客户端愿意等到服务端 MAX_EXECUTION_TIME 到点中断，而不是 10 秒就先断开。
+const COUNT_BG_NET_TIMEOUT_SECS: u32 = 660;
 
 /// 用户命令已成功拿到健康连接时，同步前端离线标记。
 ///
@@ -819,26 +823,20 @@ pub async fn execute_sql_paged(
             "SELECT * FROM ({}) AS `_aigo_paged` LIMIT {} OFFSET {}",
             cleaned, limit, offset
         );
-        // MAX_EXECUTION_TIME 优化器提示：让 MySQL 在 5 秒后自行中断这条 COUNT，
-        // 返回错误由下面的 .ok() 吞掉，退化为不显示精确总数。写在注释式提示里，
-        // 不支持该提示的引擎（如部分 Lindorm）会直接忽略而非报错。
-        let count_sql = format!(
-            "SELECT /*+ MAX_EXECUTION_TIME({}) */ COUNT(*) FROM ({}) AS `_aigo_cnt`",
-            COUNT_TIMEOUT_MS, cleaned
-        );
 
+        // 只取当前页数据，立即返回；总行数由前端另开后台请求（count_sql_rows）统计，
+        // 不阻塞打开表 / 翻页。这里 total_exact=false 表示"暂未知精确总数"。
         let rows: Vec<mysql::Row> = conn
             .query(data_sql)
             .map_err(|e| format!("分页查询失败: {}", e))?;
         let data = mysql_rows_to_json(rows);
         let data_len = data.len();
-        let total_opt: Option<usize> = conn.query_first::<usize, _>(count_sql).ok().flatten();
 
         Ok(TableDataResponse {
             table_name: "query_result".to_string(),
             data,
-            total: total_opt.unwrap_or(data_len),
-            total_exact: total_opt.is_some(),
+            total: data_len,
+            total_exact: false,
             truncated: None,
         })
     } else if conn.db_type == "postgres" || conn.db_type == "postgresql" {
@@ -853,34 +851,98 @@ pub async fn execute_sql_paged(
             "SELECT * FROM ({}) AS _aigo_paged LIMIT {} OFFSET {}",
             cleaned, limit, offset
         );
-        let count_sql = format!("SELECT COUNT(*) FROM ({}) AS _aigo_cnt", cleaned);
 
+        // 同 MySQL 分支：只取当前页，总行数交给后台 count_sql_rows。
         let msgs = client
             .simple_query(&data_sql)
             .map_err(|e| format!("分页查询失败: {}", e))?;
         let data = pg_simple_rows_to_json(&msgs);
         let data_len = data.len();
 
-        // statement_timeout 只限定这条 COUNT：超过 5 秒 PG 自行中断，query_one 返回
-        // 错误被 .ok() 吞掉，退化为不显示精确总数。连接来自池子会被复用，用完后
-        // 无论成功与否都重置回 0（默认无上限），避免污染后续查询。
-        let _ = client.batch_execute(&format!("SET statement_timeout = {}", COUNT_TIMEOUT_MS));
-        let total_opt = client
+        Ok(TableDataResponse {
+            table_name: "query_result".to_string(),
+            data,
+            total: data_len,
+            total_exact: false,
+            truncated: None,
+        })
+    } else {
+        Err("分页执行仅支持 SQL 数据库（MySQL / PostgreSQL）".to_string())
+    }
+}
+
+/// 后台统计一条"返回行"SQL 的精确总行数（`SELECT COUNT(*) FROM (sql)`）。
+///
+/// 由前端在数据渲染完成后单独 invoke，与打开表 / 翻页互不阻塞；拿到结果后前端自行
+/// 刷新底部总行数与翻页信息。大表全表扫描很慢，这里给 10 分钟的服务端执行上限
+/// （MySQL 用 MAX_EXECUTION_TIME 提示 + 放宽 net 超时，PG 用 statement_timeout），
+/// 超时或失败一律返回 None，让前端保持"未知总数"，绝不把主线程/UI 卡住。
+#[tauri::command]
+pub async fn count_sql_rows(
+    app: AppHandle,
+    connection_id: String,
+    db_name: String,
+    sql: String,
+) -> Result<Option<usize>, String> {
+    let cleaned = sql.trim().trim_end_matches(';').trim();
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+    // 只有能安全包成派生表的 SELECT / WITH 才能 COUNT；SHOW / DESC / EXPLAIN 之类
+    // 包不了子查询，直接放弃统计（这些结果集本身也很小，不需要总数）。
+    if !sql_returns_rows(cleaned) || !sql_can_be_subquery_wrapped(cleaned) {
+        return Ok(None);
+    }
+
+    let conn = ConnectionManager::get_connection(&connection_id)?;
+
+    if conn.db_type == "mysql" {
+        let acquired = ConnectionManager::acquire_mysql_conn(&connection_id)?;
+        emit_reconnect_event_if_needed(
+            &app,
+            &connection_id,
+            acquired.did_reconnect,
+            "统计总数前检测到连接已恢复",
+        );
+        let mut conn = acquired.conn;
+        // 放宽本连接的 net 读写超时（默认命令连接是 10 秒），否则后台 COUNT 还没跑完
+        // 客户端就先断线了。不支持该 SET 的引擎会忽略，走引擎自身默认值。
+        let _ = conn.query_drop(format!(
+            "SET SESSION net_read_timeout = {}",
+            COUNT_BG_NET_TIMEOUT_SECS
+        ));
+        let _ = conn.query_drop(format!(
+            "SET SESSION net_write_timeout = {}",
+            COUNT_BG_NET_TIMEOUT_SECS
+        ));
+        conn.query_drop(format!("USE `{}`", db_name))
+            .map_err(|e| format!("切换数据库失败: {}", e))?;
+        // MAX_EXECUTION_TIME 提示让 MySQL 到点自行中断；不支持该提示的引擎
+        // （如部分 Lindorm）会忽略注释，此时由上面的 net 超时兜底（约 11 分钟）。
+        let count_sql = format!(
+            "SELECT /*+ MAX_EXECUTION_TIME({}) */ COUNT(*) FROM ({}) AS `_aigo_cnt`",
+            COUNT_BG_TIMEOUT_MS, cleaned
+        );
+        let total = conn.query_first::<usize, _>(count_sql).ok().flatten();
+        Ok(total)
+    } else if conn.db_type == "postgres" || conn.db_type == "postgresql" {
+        let mut client = acquire_pg_for_command(&app, &connection_id, &db_name)?;
+        let count_sql = format!("SELECT COUNT(*) FROM ({}) AS _aigo_cnt", cleaned);
+        // statement_timeout 限定这条 COUNT 的服务端执行时长，超时 PG 自行中断；
+        // 连接来自池子，用完无论成败都重置回 0，避免污染后续查询。
+        let _ = client.batch_execute(&format!(
+            "SET statement_timeout = {}",
+            COUNT_BG_TIMEOUT_MS
+        ));
+        let total = client
             .query_one(count_sql.as_str(), &[])
             .ok()
             .and_then(|r| r.try_get::<_, i64>(0).ok())
             .map(|n| n as usize);
         let _ = client.batch_execute("SET statement_timeout = 0");
-
-        Ok(TableDataResponse {
-            table_name: "query_result".to_string(),
-            data,
-            total: total_opt.unwrap_or(data_len),
-            total_exact: total_opt.is_some(),
-            truncated: None,
-        })
+        Ok(total)
     } else {
-        Err("分页执行仅支持 SQL 数据库（MySQL / PostgreSQL）".to_string())
+        Ok(None)
     }
 }
 

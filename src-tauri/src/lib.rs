@@ -62,6 +62,7 @@ pub fn run() {
             commands::remove_redis_database,
             commands::get_pg_tables,
             commands::execute_sql_paged,
+            commands::count_sql_rows,
             commands::generate_sql_from_nl,
             // 历史记录命令
             commands::save_pinned_history,

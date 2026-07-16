@@ -461,6 +461,70 @@ function updateDataPager(tabId, response, source) {
   });
 }
 
+// 后台统计到的精确总行数回来后，只刷新底部状态栏与翻页信息，不重渲染表格数据。
+function applyAsyncCount(tabId, total) {
+  const tab = tabs.find(function(t) { return t.id === tabId; });
+  if (!tab) return;
+  const data = Array.isArray(tab.currentPageData) ? tab.currentPageData : [];
+  const response = { data: data, total: total, total_exact: true };
+  setResultStatus(tabId, response, 'browse');
+  updateDataPager(tabId, response, 'browse');
+}
+
+// 打开表 / 翻页 / 执行可翻页 SQL 后，另开一个后台请求去统计精确总行数——与主流程
+// 互不阻塞（不 await）。10 分钟拿不到就放弃，UI 一直保持"未知总数"也没关系。
+// 结果回来时只有该 tab 仍在看同一条 SQL（baseSql 未变）才刷新，否则丢弃，防止串页。
+function startAsyncCount(tabId, connectionId, dbName, sql) {
+  const tab = tabs.find(function(t) { return t.id === tabId; });
+  if (!tab || !sql) return;
+  // 同一条 SQL 已统计出精确总数：直接复用缓存，避免翻页时重复跑昂贵的 COUNT。
+  if (tab.countedSql === sql && Number.isFinite(tab.countedTotal)) {
+    applyAsyncCount(tabId, tab.countedTotal);
+    return;
+  }
+  // 同一条 SQL 已有后台统计在跑：不重复发起（翻页时尤为重要，别开一堆 COUNT）。
+  if (tab.countingSql === sql) return;
+  tab.countingSql = sql;
+
+  const { invoke } = getTauriApi();
+
+  // 前端侧的 10 分钟总时限：到点仍未返回就当放弃（后端连接也会自行超时释放）。
+  let settled = false;
+  const finish = function() {
+    settled = true;
+    const cur = tabs.find(function(t) { return t.id === tabId; });
+    if (cur && cur.countingSql === sql) cur.countingSql = null;
+  };
+  const timer = setTimeout(function() {
+    if (settled) return;
+    console.debug('后台统计总数超过 10 分钟，放弃:', sql);
+    finish();
+  }, 10 * 60 * 1000);
+
+  invoke('count_sql_rows', {
+    connectionId: connectionId,
+    dbName: dbName,
+    sql: sql,
+  }).then(function(total) {
+    clearTimeout(timer);
+    if (settled) return;
+    finish();
+    const cur = tabs.find(function(t) { return t.id === tabId; });
+    // baseSql 变了说明用户已翻到别的查询，这次结果作废。
+    if (!cur || cur.baseSql !== sql) return;
+    if (typeof total === 'number' && total >= 0) {
+      cur.countedSql = sql;
+      cur.countedTotal = total;
+      applyAsyncCount(tabId, total);
+    }
+  }).catch(function(err) {
+    clearTimeout(timer);
+    if (settled) return;
+    finish();
+    console.debug('后台统计总数失败:', err);
+  });
+}
+
 function initDataPager(tabId) {
   const pager = document.getElementById(tabId + '_dataPager');
   if (!pager || pager._dataPagerInited) return;
@@ -2884,9 +2948,22 @@ async function loadTableData(connectionId, dbName, tableName, tabId) {
     // 缓存当前页数据，GUI WHERE 值输入框的自动补全候选从这里取
     if (tabMeta) tabMeta.currentPageData = Array.isArray(tableData && tableData.data) ? tableData.data : [];
     
+    // 分页查询本身不再带总数（避免大表 COUNT 卡住打开表）。若之前已后台统计过同一条
+    // SQL 的精确总数，翻页时直接复用缓存，避免总数闪烁与重复统计。
+    const hasCachedCount = tabMeta && tabMeta.countedSql === baseSql && Number.isFinite(tabMeta.countedTotal);
+    if (hasCachedCount) {
+      tableData.total = tabMeta.countedTotal;
+      tableData.total_exact = true;
+    }
+    
     setResultStatus(tabId, tableData, 'browse');
     updateDataPager(tabId, tableData, 'browse');
     await renderTableData(tableData.data, dataHeaderRow, dataBody, dbType, 'browse');
+    
+    // 数据已经显示出来了，再另开后台请求去统计精确总行数，拿到后自动刷新底部翻页信息。
+    if (!hasCachedCount) {
+      startAsyncCount(tabId, connectionId, dbName, baseSql);
+    }
   } catch (error) {
     console.error('加载表数据时出错:', error);
     const errText = String(error);
@@ -3510,6 +3587,11 @@ function initTabSqlQuery(tabId, queryType = 'mysql') {
       setResultStatus(tabId, result, source);
       updateDataPager(tabId, result, source);
       await renderTableData(result.data, dataHeaderRow, dataBody, queryType, source);
+      
+      // 可翻页查询的总行数交给后台统计，避免大表 COUNT 阻塞执行结果的展示。
+      if (usePaged) {
+        startAsyncCount(tabId, activeTab.connectionId, activeTab.dbName, sql);
+      }
       
       addToHistory(sql);
       
