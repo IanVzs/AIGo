@@ -438,9 +438,9 @@ fn assess_request(
         "run_command" => {
             let command = string_arg(&request.args, "command")
                 .ok_or_else(|| "缺少 command 参数".to_string())?;
-            let cwd = string_arg(&request.args, "cwd")
-                .unwrap_or_else(|| workspace_root().to_string_lossy().to_string());
-            ensure_path_allowed(&cwd, settings, false)?;
+            // cwd 仅作进程工作目录：中性路径落到家目录，不再做可信目录拦截。
+            // 可信目录只约束 list_dir / read_file / write_file。
+            let _cwd = resolve_run_command_cwd(string_arg(&request.args, "cwd").as_deref())?;
             if let Some(reason) = blocked_command_reason(&command) {
                 decision.blocked = true;
                 decision.needs_approval = false;
@@ -518,8 +518,9 @@ fn usize_arg(args: &Value, key: &str, default: usize, max: usize) -> usize {
 fn trust_key_for(request: &AgentToolRequest) -> String {
     match request.tool.as_str() {
         "run_command" => {
-            let cwd = string_arg(&request.args, "cwd")
-                .unwrap_or_else(|| workspace_root().to_string_lossy().to_string());
+            let cwd = resolve_run_command_cwd(string_arg(&request.args, "cwd").as_deref())
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| default_run_command_cwd().to_string_lossy().to_string());
             let command = string_arg(&request.args, "command").unwrap_or_default();
             format!("{}::{}", normalize_display_path(&cwd), command.trim())
         }
@@ -609,6 +610,53 @@ fn ensure_path_allowed(
     } else {
         Err("路径不在可信目录内，请先到设置中添加可信目录".to_string())
     }
+}
+
+/// 命令默认工作目录：优先用户家目录，否则回退到 AI Go 工作区。
+fn default_run_command_cwd() -> PathBuf {
+    if let Some(home) = dirs::home_dir().filter(|p| p.is_dir()) {
+        return home;
+    }
+    let workspace = workspace_root();
+    if workspace.is_dir() {
+        return workspace;
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// 模型常把「无所谓在哪跑」的命令挂到根目录或临时目录；这些不算有效项目 cwd。
+fn is_neutral_run_cwd(path: &str) -> bool {
+    matches!(
+        path.trim(),
+        "/" | "/tmp" | "/var/tmp" | "/private/tmp" | "." | "./"
+    )
+}
+
+/// 解析 `run_command` 的 cwd。
+///
+/// 可信目录只约束文件工具；命令 cwd 规则：
+/// 1. 未指定、无效、或中性路径（`/`、`/tmp` 等）→ 落到家目录；
+/// 2. 指定了存在的目录 → 直接使用（不再因「不在可信目录」而拒绝整条命令）。
+fn resolve_run_command_cwd(requested: Option<&str>) -> Result<PathBuf, String> {
+    let fallback = default_run_command_cwd()
+        .canonicalize()
+        .unwrap_or_else(|_| default_run_command_cwd());
+    if !fallback.is_dir() {
+        return Err("无法确定可用的命令工作目录".to_string());
+    }
+
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(fallback);
+    };
+    if is_neutral_run_cwd(raw) {
+        return Ok(fallback);
+    }
+
+    let candidate = PathBuf::from(raw);
+    if !candidate.is_dir() {
+        return Ok(fallback);
+    }
+    Ok(candidate.canonicalize().unwrap_or(fallback))
 }
 
 fn tool_list_dir(request: &AgentToolRequest) -> Result<AgentToolResult, String> {
@@ -713,15 +761,13 @@ fn tool_write_file(request: &AgentToolRequest) -> Result<AgentToolResult, String
 }
 
 fn tool_run_command(request: &AgentToolRequest) -> Result<AgentToolResult, String> {
-    let settings = load_settings_inner();
     let command =
         string_arg(&request.args, "command").ok_or_else(|| "缺少 command 参数".to_string())?;
     if let Some(reason) = blocked_command_reason(&command) {
         return Err(reason);
     }
-    let cwd = string_arg(&request.args, "cwd")
-        .unwrap_or_else(|| workspace_root().to_string_lossy().to_string());
-    let cwd = ensure_path_allowed(&cwd, &settings, false)?;
+    let requested_cwd = string_arg(&request.args, "cwd");
+    let cwd = resolve_run_command_cwd(requested_cwd.as_deref())?;
     if !cwd.is_dir() {
         return Err("cwd 不是目录".to_string());
     }
@@ -814,6 +860,7 @@ fn tool_run_command(request: &AgentToolRequest) -> Result<AgentToolResult, Strin
         meta: serde_json::json!({
             "command": command,
             "cwd": cwd,
+            "requested_cwd": requested_cwd,
             "exit_code": exit_code,
             "timed_out": timed_out
         }),
@@ -1357,11 +1404,16 @@ fn agent_tool_prompt() -> &'static str {
     r#"你在 AI Go 的本地智能体模式中工作。你可以请求本地工具，但不能假装已经执行。
 
 可用工具：
-- list_dir: {"path": "/absolute/path"}
-- read_file: {"path": "/absolute/path", "max_bytes": 262144}
-- write_file: {"path": "/absolute/path", "content": "..."}
-- run_command: {"command": "cargo check", "cwd": "/absolute/path", "timeout_secs": 20}
+- list_dir: {"path": "/absolute/path"}  （路径必须在可信目录内）
+- read_file: {"path": "/absolute/path", "max_bytes": 262144}  （路径必须在可信目录内）
+- write_file: {"path": "/absolute/path", "content": "..."}  （路径必须在可信目录内）
+- run_command: {"command": "cargo check", "cwd": "/absolute/project", "timeout_secs": 20}
 - mcp_call: {"server_id": "server-id", "tool_name": "toolName", "arguments": {"key": "value"}}
+
+run_command 的 cwd：
+- 与项目无关的系统命令（如 pgrep、which、uname）不要填 cwd，或省略该字段；后端会在用户家目录执行。
+- 不要使用 "/"、"/tmp" 作为 cwd。
+- 只有需要在某项目目录下跑构建/测试时，才把 cwd 设为该项目的绝对路径。
 
 当你需要工具时，只输出一个 JSON 对象，不要加 markdown，不要加解释：
 {"aigo_tool_call":{"tool":"read_file","args":{"path":"/absolute/path"},"reason":"为什么需要读取"}}
@@ -1594,6 +1646,33 @@ mod tests {
         assert!(blocked_command_reason("rm -rf /tmp/a").is_some());
         assert!(blocked_command_reason("sudo whoami").is_some());
         assert!(blocked_command_reason("cargo check").is_none());
+    }
+
+    #[test]
+    fn resolves_neutral_run_cwd_to_home() {
+        assert!(is_neutral_run_cwd("/"));
+        assert!(is_neutral_run_cwd("/tmp"));
+        assert!(!is_neutral_run_cwd("/home/ian/项目"));
+
+        let home = default_run_command_cwd()
+            .canonicalize()
+            .unwrap_or_else(|_| default_run_command_cwd());
+        let from_root = resolve_run_command_cwd(Some("/")).expect("cwd");
+        let from_tmp = resolve_run_command_cwd(Some("/tmp")).expect("cwd");
+        let omitted = resolve_run_command_cwd(None).expect("cwd");
+        assert_eq!(from_root, home);
+        assert_eq!(from_tmp, home);
+        assert_eq!(omitted, home);
+    }
+
+    #[test]
+    fn resolves_explicit_existing_run_cwd() {
+        let workspace = workspace_root()
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root());
+        let resolved =
+            resolve_run_command_cwd(Some(workspace.to_str().expect("utf8"))).expect("cwd");
+        assert_eq!(resolved, workspace);
     }
 
     #[test]

@@ -161,7 +161,7 @@
       el('div', { class: 'agent-panel-head' },
         el('div', null,
           el('div', { class: 'setting-label' }, '可信目录'),
-          el('div', { class: 'setting-description' }, '智能体只允许在这些目录及应用数据目录内读写/执行 cwd。')
+          el('div', { class: 'setting-description' }, '智能体只允许在这些目录及应用数据目录内读写文件。执行命令的 cwd 不在此限制内；未指定或使用 /、/tmp 时会落到用户家目录。')
         ),
         el('button', {
           class: 'setting-path-btn',

@@ -122,12 +122,13 @@ Agent 不是让模型直接控制电脑，而是“工具请求 + 用户审批 +
 | `list_dir` | 列出可信目录内目录项 | 低 |
 | `read_file` | 读取可信目录内文本文件，大小截断 | 低 |
 | `write_file` | 写入可信目录内文件 | 高 |
-| `run_command` | 在可信 cwd 执行单个命令，带超时和输出截断 | 高 |
+| `run_command` | 执行单个命令（默认 cwd 为用户家目录），带超时和输出截断 | 高 |
 | `mcp_call` | 调用已配置 MCP server 的工具 | 高 |
 
 安全限制：
 
-- 读写路径必须位于可信目录或应用数据目录内。
+- 文件读写路径必须位于可信目录或应用数据目录内；`run_command` 的 cwd 不受可信目录拦截。
+- `run_command` 未指定 cwd，或 cwd 为 `/`、`/tmp` 等中性路径时，落到用户家目录；显式给出存在的目录则直接使用。
 - `run_command` 不支持 shell 管道、重定向、多命令；命令行会拆成单个程序和参数。
 - 命令执行有超时，stdout/stderr 有输出上限。
 - 命令环境变量最小化，只保留基础 `PATH`、`HOME`、`LANG`。
@@ -141,7 +142,7 @@ Agent 不是让模型直接控制电脑，而是“工具请求 + 用户审批 +
   - `always_confirm`：读取与写文件/命令/MCP 都需确认，且不启用“本次信任”自动放行。
   - `read_auto_write_confirm`：读取自动；写文件/命令/MCP 每次都需确认（不记会话信任）。
   - `session_trust_first`：读取自动；写文件/命令/MCP 首次需确认，可用“本次信任”在本会话内自动放行同一目标。
-- `trusted_dirs`：可信目录。文件工具和命令 cwd 都必须在这些目录内。
+- `trusted_dirs`：可信目录。约束 `list_dir` / `read_file` / `write_file` 的路径；不拦截 `run_command` 的 cwd。
 - `permanent_trusts`：永久信任规则。来自工具卡片的“永久信任”，可在设置页移除。
 - `skill_dirs`：Skill 扫描目录。
 - `mcp_servers`：MCP server 配置。
