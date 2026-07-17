@@ -321,6 +321,16 @@ function updateAttachmentBar() {
   });
 }
 
+function isDialogCancelError(err) {
+  const msg = String(err && (err.message || err) || '').toLowerCase();
+  return (
+    msg.includes('cancel') ||
+    msg.includes('dismiss') ||
+    msg.includes('abort') ||
+    msg.includes('用户已取消')
+  );
+}
+
 async function handleFileUpload() {
   const tauri = ensureTauriCompat();
   try {
@@ -335,12 +345,14 @@ async function handleFileUpload() {
             directory: false
           });
 
-          if (files && (Array.isArray(files) ? files.length > 0 : files)) {
-            const filePaths = Array.isArray(files) ? files : [files];
-            selectedFiles = filePaths;
-            updateAttachmentBar();
-          }
+          // Esc / 取消：dialog 通常 resolve null，不当作错误
+          if (!files || (Array.isArray(files) && files.length === 0)) return;
+
+          const filePaths = Array.isArray(files) ? files : [files];
+          selectedFiles = filePaths;
+          updateAttachmentBar();
         } catch (dialogError) {
+          if (isDialogCancelError(dialogError)) return;
           console.error('Tauri 对话框失败:', dialogError);
           document.getElementById('fileInput').click();
         }
@@ -351,6 +363,7 @@ async function handleFileUpload() {
       document.getElementById('fileInput').click();
     }
   } catch (error) {
+    if (isDialogCancelError(error)) return;
     console.error('文件选择失败:', error);
     document.getElementById('fileInput').click();
   }
@@ -1994,6 +2007,10 @@ async function runAssistantTurn(session, lastUserOverride) {
 
     if (ChannelCtor) {
       for (let round = 0; round < AGENT_MAX_TOOL_ROUNDS; round += 1) {
+        if (simulateAbort) {
+          reply = reply || '已停止生成。';
+          break;
+        }
         const streamId = genId();
         currentStreamId = streamId;
         let acc = '';
@@ -2006,10 +2023,13 @@ async function runAssistantTurn(session, lastUserOverride) {
             acc = '';
             if (round === 0) reasoningAcc = '';
             if (stillCurrent()) {
+              // 工具续轮先显示短状态，避免把上一轮工具 JSON 残留在气泡里
               setStreamText(round === 0 ? '' : 'AI 正在根据工具结果继续处理…');
               if (liveThinkBody && round === 0) liveThinkBody.textContent = '';
             }
           } else if (ev.event === 'delta') {
+            // 已识别到工具请求后不再把原始 JSON 刷进气泡，减少闪烁
+            if (pendingTool) return;
             acc += (ev.data && ev.data.text) || '';
             if (stillCurrent()) setStreamText(acc);
           } else if (ev.event === 'reasoning') {
@@ -2031,6 +2051,10 @@ async function runAssistantTurn(session, lastUserOverride) {
           sid: streamId,
           channel: ch
         });
+        if (simulateAbort) {
+          reply = (result && result.reply) || acc || reply || '已停止生成。';
+          break;
+        }
         reply = (result && result.reply) || acc;
         profileId = (result && (result.profile_id || result.profileId)) || profileId || '';
         pendingTool = pendingTool || (result && (result.tool_request || result.toolRequest));
@@ -2050,7 +2074,8 @@ async function runAssistantTurn(session, lastUserOverride) {
               risk_level: 'high',
               reason: String(e && e.message ? e.message : e),
               summary: agentToolSummary(pendingTool, null),
-              trust_key: ''
+              trust_key: '',
+              session_trust_allowed: false
             };
           }
         }
@@ -2063,6 +2088,11 @@ async function runAssistantTurn(session, lastUserOverride) {
           ai,
           toolCalls
         );
+        if (simulateAbort) {
+          reply = '已停止生成。';
+          break;
+        }
+        // 回喂模型时保留完整工具调用 JSON；界面气泡用后续轮次的自然语言覆盖
         workingMessages.push({ role: 'assistant', content: reply });
         workingMessages.push({ role: 'user', content: formatToolResultForModel(pendingTool, toolResult) });
         if (round === AGENT_MAX_TOOL_ROUNDS - 1) {

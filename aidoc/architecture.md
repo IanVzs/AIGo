@@ -250,3 +250,4 @@ MCP 调用有 30 秒超时。MCP server 本身由用户配置，aigo 不会内�
 - MCP tools 刷新会临时启动 server；如果 server 初始化很慢或需要交互登录，会超时或失败。
 - `run_command` 为安全起见不走 shell，不支持管道和重定向。
 - Agent 工具循环上限为 6 轮。
+- Linux 下若桌面图标主题缺少 `image-missing.svg`，原生文件/目录对话框可能在取消时触发 GTK abort；启动时会尝试修补或回退到 Adwaita（见 `lib.rs` 的 `ensure_safe_gtk_icon_theme`）。

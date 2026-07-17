@@ -275,8 +275,13 @@
       document.removeEventListener('keydown', onKey);
       backdrop.remove();
     }
-    function onKey(e) { if (e.key === 'Escape') close(); }
-    backdrop.addEventListener('click', function (e) { if (e.target === backdrop) close(); });
+    // 原生目录对话框用 Esc 取消时，不要连带关掉管理窗（见 SettingsTauri.shouldIgnoreEscape）
+    function onKey(e) {
+      if (e.key === 'Escape' && !SettingsTauri.shouldIgnoreEscape()) close();
+    }
+    backdrop.addEventListener('click', function (e) {
+      if (e.target === backdrop && !SettingsTauri.shouldIgnoreEscape()) close();
+    });
     document.addEventListener('keydown', onKey);
     backdrop.appendChild(modal);
     document.body.appendChild(backdrop);
@@ -409,9 +414,15 @@
       document.removeEventListener('keydown', onKey);
       backdrop.remove();
     }
-    // 表单弹窗叠在管理弹窗之上时，Esc 只关表单，不连带关掉管理弹窗。
-    function onKey(e) { if (e.key === 'Escape' && !document.querySelector('.mcp-form-backdrop')) close(); }
-    backdrop.addEventListener('click', function (e) { if (e.target === backdrop) close(); });
+    // 表单弹窗叠在管理弹窗之上时，Esc 只关表单；原生目录对话框取消时也不关管理窗。
+    function onKey(e) {
+      if (e.key !== 'Escape' || SettingsTauri.shouldIgnoreEscape()) return;
+      if (document.querySelector('.mcp-form-backdrop')) return;
+      close();
+    }
+    backdrop.addEventListener('click', function (e) {
+      if (e.target === backdrop && !SettingsTauri.shouldIgnoreEscape()) close();
+    });
     document.addEventListener('keydown', onKey);
     backdrop.appendChild(modal);
     document.body.appendChild(backdrop);
@@ -539,8 +550,12 @@
       document.removeEventListener('keydown', onKey);
       backdrop.remove();
     }
-    function onKey(e) { if (e.key === 'Escape') close(); }
-    backdrop.addEventListener('click', function (e) { if (e.target === backdrop) close(); });
+    function onKey(e) {
+      if (e.key === 'Escape' && !SettingsTauri.shouldIgnoreEscape()) close();
+    }
+    backdrop.addEventListener('click', function (e) {
+      if (e.target === backdrop && !SettingsTauri.shouldIgnoreEscape()) close();
+    });
     document.addEventListener('keydown', onKey);
 
     var idInput = el('input', { type: 'text', value: existing ? existing.id : '', placeholder: 'filesystem' });

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::command;
 use tauri::ipc::Channel;
 
@@ -24,12 +24,39 @@ const MAX_SKILL_BYTES: usize = 48 * 1024;
 const MAX_LIST_ENTRIES: usize = 200;
 const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 20;
 const MCP_TIMEOUT_SECS: u64 = 30;
+/// Agent 多轮工具循环里会反复 build_agent_messages；短 TTL 缓存避免每轮扫盘读 SKILL.md。
+const SKILL_CACHE_TTL: Duration = Duration::from_secs(45);
 /// 工具结果回喂时的标记，需与前端 formatToolResultForModel 保持一致，
 /// 用于 Skill 匹配跳过工具结果、回退到真正的用户问题。
 const TOOL_RESULT_MARKER: &str = "[AI Go 工具执行结果]";
 
 static AGENT_CANCEL: Lazy<Mutex<HashMap<String, Arc<AtomicBool>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+
+struct SkillScanCache {
+    dirs_key: String,
+    skills: Vec<AgentSkillInfo>,
+    at: Instant,
+}
+
+struct SkillContextCache {
+    dirs_key: String,
+    query: String,
+    context: String,
+    at: Instant,
+}
+
+static SKILL_SCAN_CACHE: Lazy<Mutex<Option<SkillScanCache>>> = Lazy::new(|| Mutex::new(None));
+static SKILL_CONTEXT_CACHE: Lazy<Mutex<Option<SkillContextCache>>> = Lazy::new(|| Mutex::new(None));
+
+fn skill_dirs_key(dirs: &[String]) -> String {
+    dirs.join("\n")
+}
+
+fn invalidate_skill_caches() {
+    *SKILL_SCAN_CACHE.lock().unwrap() = None;
+    *SKILL_CONTEXT_CACHE.lock().unwrap() = None;
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -231,6 +258,7 @@ fn save_settings_inner(mut settings: AgentSettings) -> Result<AgentSettings, Str
     let json = serde_json::to_string_pretty(&settings)
         .map_err(|e| format!("序列化智能体设置失败: {}", e))?;
     fs::write(settings_file(), json).map_err(|e| format!("写入智能体设置失败: {}", e))?;
+    invalidate_skill_caches();
     Ok(settings)
 }
 
@@ -270,6 +298,8 @@ pub fn agent_forget_trust(id: String) -> Result<AgentSettings, String> {
 
 #[command]
 pub fn agent_scan_skills() -> Result<Vec<AgentSkillInfo>, String> {
+    // 设置页“刷新”需要看到磁盘上的最新 Skill，不能吃 TTL 缓存。
+    invalidate_skill_caches();
     Ok(scan_skills(&load_settings_inner()))
 }
 
@@ -819,6 +849,15 @@ fn tool_mcp_call(request: &AgentToolRequest) -> Result<AgentToolResult, String> 
 }
 
 fn scan_skills(settings: &AgentSettings) -> Vec<AgentSkillInfo> {
+    let dirs_key = skill_dirs_key(&settings.skill_dirs);
+    if let Ok(guard) = SKILL_SCAN_CACHE.lock() {
+        if let Some(cache) = guard.as_ref() {
+            if cache.dirs_key == dirs_key && cache.at.elapsed() < SKILL_CACHE_TTL {
+                return cache.skills.clone();
+            }
+        }
+    }
+
     let mut out = Vec::new();
     for dir in &settings.skill_dirs {
         let root = PathBuf::from(dir);
@@ -829,6 +868,14 @@ fn scan_skills(settings: &AgentSettings) -> Vec<AgentSkillInfo> {
         if out.len() >= 200 {
             break;
         }
+    }
+
+    if let Ok(mut guard) = SKILL_SCAN_CACHE.lock() {
+        *guard = Some(SkillScanCache {
+            dirs_key,
+            skills: out.clone(),
+            at: Instant::now(),
+        });
     }
     out
 }
@@ -959,6 +1006,19 @@ fn skill_context_for(messages: &[ChatMessage], settings: &AgentSettings) -> Stri
     if query_tokens.is_empty() {
         return String::new();
     }
+
+    let dirs_key = skill_dirs_key(&settings.skill_dirs);
+    if let Ok(guard) = SKILL_CONTEXT_CACHE.lock() {
+        if let Some(cache) = guard.as_ref() {
+            if cache.dirs_key == dirs_key
+                && cache.query == query
+                && cache.at.elapsed() < SKILL_CACHE_TTL
+            {
+                return cache.context.clone();
+            }
+        }
+    }
+
     let skills = scan_skills(settings);
     let mut scored: Vec<(usize, AgentSkillInfo)> = skills
         .into_iter()
@@ -984,14 +1044,24 @@ fn skill_context_for(messages: &[ChatMessage], settings: &AgentSettings) -> Stri
             ));
         }
     }
-    if blocks.is_empty() {
+    let context = if blocks.is_empty() {
         String::new()
     } else {
         format!(
             "\n\n以下是根据用户问题自动匹配到的本地 Skill，请遵守其中流程和约束：\n{}",
             blocks.join("\n\n---\n\n")
         )
+    };
+
+    if let Ok(mut guard) = SKILL_CONTEXT_CACHE.lock() {
+        *guard = Some(SkillContextCache {
+            dirs_key,
+            query,
+            context: context.clone(),
+            at: Instant::now(),
+        });
     }
+    context
 }
 
 fn mcp_context_for(settings: &AgentSettings) -> String {
@@ -1430,9 +1500,21 @@ pub async fn agent_run_turn(
         let tool_request = parse_tool_request(&reply);
         if let Some(request) = tool_request.clone() {
             let settings = load_settings_inner();
-            if let Ok(decision) = assess_request(&request, &settings) {
-                let _ = channel.send(AgentStreamEvent::ToolRequest { request, decision });
-            }
+            // 评估失败也要推送 ToolRequest，避免前端再绕一圈 assess，拖慢工具循环。
+            let decision = match assess_request(&request, &settings) {
+                Ok(d) => d,
+                Err(e) => AgentPolicyDecision {
+                    allowed: false,
+                    needs_approval: false,
+                    blocked: true,
+                    risk_level: "high".to_string(),
+                    reason: e,
+                    summary: format!("工具 {}", request.tool),
+                    trust_key: String::new(),
+                    session_trust_allowed: false,
+                },
+            };
+            let _ = channel.send(AgentStreamEvent::ToolRequest { request, decision });
         }
         Ok(AgentReply {
             reply,
