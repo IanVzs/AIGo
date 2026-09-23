@@ -8,6 +8,7 @@ pub mod history;
 pub mod http_send;
 pub mod probe;
 pub mod sql_store;
+pub mod pdf;
 
 pub use ai::*;
 pub use agent::*;
@@ -19,3 +20,4 @@ pub use history::*;
 pub use http_send::{send_http_request, HttpRequest, HttpResponse};
 pub use probe::*;
 pub use sql_store::*;
+pub use pdf::*;

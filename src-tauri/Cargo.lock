@@ -44,6 +44,7 @@ dependencies = [
 name = "ai-go"
 version = "1.7.0"
 dependencies = [
+ "base64 0.22.1",
  "curl",
  "dirs 5.0.1",
  "mysql",

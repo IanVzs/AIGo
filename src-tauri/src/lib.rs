@@ -193,6 +193,8 @@ pub fn run() {
             commands::save_db_connection_config,
             commands::load_db_connection_configs,
             commands::delete_db_connection_config,
+            // 小工具页面pdf功能
+            commands::pdf_save,
             // HTTP请求命令（定义在 commands::http_send，供 generate_handler 生成桥接）
             commands::http_send::send_http_request,
             // AI / 模型管理命令
