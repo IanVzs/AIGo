@@ -1,6 +1,6 @@
 [package]
 name = "ai-go"
-version = "1.6.5"
+version = "1.7.0"
 description = "AI Go - 开发者工具箱"
 authors = ["you"]
 edition = "2021"
@@ -36,4 +36,8 @@ native-tls = "0.2"
 tokio = { version = "1", features = ["full"] }
 dirs = "5"
 once_cell = "1"
+base64 = "0.22"
+
+[dev-dependencies]
+tempfile = "3"
 

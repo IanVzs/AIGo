@@ -7,8 +7,143 @@ pub mod utils;
 
 use commands::init_config;
 
+/// Removes the appmenu GTK module from GTK_MODULES before GTK initializes.
+///
+/// Many Linux desktop sessions (Ubuntu/Unity heritage) inject
+/// `appmenu-gtk-module` into GTK_MODULES for a global app menu, but distros
+/// like Fedora don't ship it, so GTK logs a noisy
+/// `Failed to load module "appmenu-gtk-module"` warning at startup. The module
+/// never loads anyway, so stripping it only removes the warning, not behavior.
+#[cfg(target_os = "linux")]
+fn strip_appmenu_gtk_module() {
+    let Ok(modules) = std::env::var("GTK_MODULES") else { return };
+    if !modules.contains("appmenu-gtk-module") {
+        return;
+    }
+    let filtered: Vec<&str> = modules
+        .split(':')
+        .filter(|m| !m.is_empty() && !m.contains("appmenu-gtk-module"))
+        .collect();
+    if filtered.is_empty() {
+        std::env::remove_var("GTK_MODULES");
+    } else {
+        std::env::set_var("GTK_MODULES", filtered.join(":"));
+    }
+}
+
+/// Avoid GTK hard-aborting on native file/folder dialogs when the active icon
+/// theme is incomplete (missing `image-missing.svg`).
+///
+/// Broken themes like a partial "Infinity" install cause
+/// `gtkiconhelper.c: ensure_surface_for_gicon` assertion failures — often when
+/// the user cancels a dialog with Esc — which kills the whole process.
+/// Process-local fallback to Adwaita keeps dialogs usable without changing the
+/// desktop-wide theme.
+#[cfg(target_os = "linux")]
+fn ensure_safe_gtk_icon_theme() {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn theme_has_image_missing(theme: &str) -> bool {
+        if theme.is_empty() || theme == "Adwaita" || theme == "hicolor" {
+            return true;
+        }
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(home) = dirs::home_dir() {
+            roots.push(home.join(".local/share/icons"));
+            roots.push(home.join(".icons"));
+        }
+        roots.push(PathBuf::from("/usr/share/icons"));
+        roots.push(PathBuf::from("/usr/local/share/icons"));
+
+        let relative = Path::new(theme)
+            .join("scalable")
+            .join("status")
+            .join("image-missing.svg");
+        let mut saw_theme_dir = false;
+        for root in roots {
+            let theme_dir = root.join(theme);
+            if theme_dir.is_dir() {
+                saw_theme_dir = true;
+                if theme_dir.join("scalable/status/image-missing.svg").is_file()
+                    || root.join(&relative).is_file()
+                {
+                    return true;
+                }
+            }
+        }
+        // Unknown / not installed theme: leave alone. Only override when the
+        // theme exists but is clearly broken.
+        !saw_theme_dir
+    }
+
+    fn current_icon_theme() -> Option<String> {
+        if let Ok(theme) = std::env::var("GTK_ICON_THEME_NAME") {
+            let theme = theme.trim().trim_matches('"').trim_matches('\'').to_string();
+            if !theme.is_empty() {
+                return Some(theme);
+            }
+        }
+        let output = Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "icon-theme"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let theme = raw
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_string();
+        if theme.is_empty() {
+            None
+        } else {
+            Some(theme)
+        }
+    }
+
+    let adwaita_ok =
+        Path::new("/usr/share/icons/Adwaita/scalable/status/image-missing.svg").is_file();
+    if !adwaita_ok {
+        return;
+    }
+    let Some(theme) = current_icon_theme() else {
+        return;
+    };
+    if theme_has_image_missing(&theme) {
+        return;
+    }
+    // Best-effort repair for the user's theme so other GTK apps benefit too.
+    if let Some(home) = dirs::home_dir() {
+        let theme_root = home.join(".local/share/icons").join(&theme);
+        if theme_root.is_dir() {
+            let dest_dir = theme_root.join("scalable/status");
+            let dest = dest_dir.join("image-missing.svg");
+            if !dest.exists() {
+                let src = Path::new("/usr/share/icons/Adwaita/scalable/status/image-missing.svg");
+                let _ = std::fs::create_dir_all(&dest_dir);
+                let _ = std::fs::copy(src, &dest);
+                if dest.is_file() {
+                    return;
+                }
+            }
+        }
+    }
+    std::env::set_var("GTK_ICON_THEME_NAME", "Adwaita");
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Must run before Tauri/GTK initializes the event loop (see fn docs).
+    #[cfg(target_os = "linux")]
+    {
+        strip_appmenu_gtk_module();
+        ensure_safe_gtk_icon_theme();
+    }
+
     init_config();
     crate::ai::init_ai();
 
@@ -34,6 +169,7 @@ pub fn run() {
             commands::remove_redis_database,
             commands::get_pg_tables,
             commands::execute_sql_paged,
+            commands::count_sql_rows,
             commands::generate_sql_from_nl,
             // 历史记录命令
             commands::save_pinned_history,
@@ -47,6 +183,8 @@ pub fn run() {
             commands::set_data_directory,
             commands::migrate_data_files,
             commands::get_data_files_info,
+            commands::check_data_dir_safety,
+            commands::preview_data_migration,
             // 接口测试数据命令
             commands::save_api_test_data,
             commands::load_api_test_data,
@@ -55,6 +193,8 @@ pub fn run() {
             commands::save_db_connection_config,
             commands::load_db_connection_configs,
             commands::delete_db_connection_config,
+            // 小工具页面pdf功能
+            commands::pdf_save,
             // HTTP请求命令（定义在 commands::http_send，供 generate_handler 生成桥接）
             commands::http_send::send_http_request,
             // AI / 模型管理命令

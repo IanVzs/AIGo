@@ -42,8 +42,9 @@ dependencies = [
 
 [[package]]
 name = "ai-go"
-version = "1.6.5"
+version = "1.7.0"
 dependencies = [
+ "base64 0.22.1",
  "curl",
  "dirs 5.0.1",
  "mysql",
@@ -61,6 +62,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
+ "tempfile",
  "tokio",
 ]
 

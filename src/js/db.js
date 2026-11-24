@@ -461,6 +461,70 @@ function updateDataPager(tabId, response, source) {
   });
 }
 
+// 后台统计到的精确总行数回来后，只刷新底部状态栏与翻页信息，不重渲染表格数据。
+function applyAsyncCount(tabId, total) {
+  const tab = tabs.find(function(t) { return t.id === tabId; });
+  if (!tab) return;
+  const data = Array.isArray(tab.currentPageData) ? tab.currentPageData : [];
+  const response = { data: data, total: total, total_exact: true };
+  setResultStatus(tabId, response, 'browse');
+  updateDataPager(tabId, response, 'browse');
+}
+
+// 打开表 / 翻页 / 执行可翻页 SQL 后，另开一个后台请求去统计精确总行数——与主流程
+// 互不阻塞（不 await）。10 分钟拿不到就放弃，UI 一直保持"未知总数"也没关系。
+// 结果回来时只有该 tab 仍在看同一条 SQL（baseSql 未变）才刷新，否则丢弃，防止串页。
+function startAsyncCount(tabId, connectionId, dbName, sql) {
+  const tab = tabs.find(function(t) { return t.id === tabId; });
+  if (!tab || !sql) return;
+  // 同一条 SQL 已统计出精确总数：直接复用缓存，避免翻页时重复跑昂贵的 COUNT。
+  if (tab.countedSql === sql && Number.isFinite(tab.countedTotal)) {
+    applyAsyncCount(tabId, tab.countedTotal);
+    return;
+  }
+  // 同一条 SQL 已有后台统计在跑：不重复发起（翻页时尤为重要，别开一堆 COUNT）。
+  if (tab.countingSql === sql) return;
+  tab.countingSql = sql;
+
+  const { invoke } = getTauriApi();
+
+  // 前端侧的 10 分钟总时限：到点仍未返回就当放弃（后端连接也会自行超时释放）。
+  let settled = false;
+  const finish = function() {
+    settled = true;
+    const cur = tabs.find(function(t) { return t.id === tabId; });
+    if (cur && cur.countingSql === sql) cur.countingSql = null;
+  };
+  const timer = setTimeout(function() {
+    if (settled) return;
+    console.debug('后台统计总数超过 10 分钟，放弃:', sql);
+    finish();
+  }, 10 * 60 * 1000);
+
+  invoke('count_sql_rows', {
+    connectionId: connectionId,
+    dbName: dbName,
+    sql: sql,
+  }).then(function(total) {
+    clearTimeout(timer);
+    if (settled) return;
+    finish();
+    const cur = tabs.find(function(t) { return t.id === tabId; });
+    // baseSql 变了说明用户已翻到别的查询，这次结果作废。
+    if (!cur || cur.baseSql !== sql) return;
+    if (typeof total === 'number' && total >= 0) {
+      cur.countedSql = sql;
+      cur.countedTotal = total;
+      applyAsyncCount(tabId, total);
+    }
+  }).catch(function(err) {
+    clearTimeout(timer);
+    if (settled) return;
+    finish();
+    console.debug('后台统计总数失败:', err);
+  });
+}
+
 function initDataPager(tabId) {
   const pager = document.getElementById(tabId + '_dataPager');
   if (!pager || pager._dataPagerInited) return;
@@ -2884,9 +2948,22 @@ async function loadTableData(connectionId, dbName, tableName, tabId) {
     // 缓存当前页数据，GUI WHERE 值输入框的自动补全候选从这里取
     if (tabMeta) tabMeta.currentPageData = Array.isArray(tableData && tableData.data) ? tableData.data : [];
     
+    // 分页查询本身不再带总数（避免大表 COUNT 卡住打开表）。若之前已后台统计过同一条
+    // SQL 的精确总数，翻页时直接复用缓存，避免总数闪烁与重复统计。
+    const hasCachedCount = tabMeta && tabMeta.countedSql === baseSql && Number.isFinite(tabMeta.countedTotal);
+    if (hasCachedCount) {
+      tableData.total = tabMeta.countedTotal;
+      tableData.total_exact = true;
+    }
+    
     setResultStatus(tabId, tableData, 'browse');
     updateDataPager(tabId, tableData, 'browse');
     await renderTableData(tableData.data, dataHeaderRow, dataBody, dbType, 'browse');
+    
+    // 数据已经显示出来了，再另开后台请求去统计精确总行数，拿到后自动刷新底部翻页信息。
+    if (!hasCachedCount) {
+      startAsyncCount(tabId, connectionId, dbName, baseSql);
+    }
   } catch (error) {
     console.error('加载表数据时出错:', error);
     const errText = String(error);
@@ -2908,19 +2985,19 @@ async function loadTableData(connectionId, dbName, tableName, tabId) {
  *
  * 设计目的：长 SQL 不再挤掉结果区。
  *   - workspace（专注写）：max-height = 用户拖拽过的工作高度（默认 200px ≈ 10 行）
- *   - compact（让位结果）：max-height = ~56px ≈ 2 行 + 渐隐遮罩 + "N 行 ↗" 徽章
+ *   - compact（让位结果）：贴合内容高度，封顶 ~56px；内容超出则加渐隐遮罩 + "N 行 ↗" 徽章
+ *     （短 SQL 收起后不再是固定 56px 空盒子，而是刚好包住内容）
  *
  * 切换规则（全自动，零手动）：
- *   - 初始 / Esc / 执行成功 300ms 后 → compact
+ *   - 初始 / Esc / 编辑器失焦（focus 离开 SQL 编辑器）/ 执行成功后 → compact
  *   - focus / 用户输入（origin !== 'setValue'）/ 点击徽章 → workspace
- *   - 程序写入（GUI builder setValue）不切换态，按"内容空 → workspace, 否则保持"决定
+ *   - 程序写入（GUI builder setValue）不切换态：compact 时按新内容重新贴合高度
  *
  * 持久化：用户拖出来的 workspace 高度写到 localStorage（全局共用一份）。
  */
 const SQL_EDITOR_STATE_STORAGE_KEY = 'aigo:sqlEditor:workspaceHeight';
 const SQL_EDITOR_DEFAULT_WORKSPACE_HEIGHT = 200;
 const SQL_EDITOR_MIN_HEIGHT = 80;
-const SQL_EDITOR_COMPACT_LINE_THRESHOLD = 2;
 
 function readPersistedWorkspaceHeight() {
   try {
@@ -2972,15 +3049,36 @@ function setupSqlEditorTwoState(tabId, editor, executeBtn) {
   let currentState = null;
   let autoCompactTimer = null;
 
-  function lineCount() { return editor.lineCount(); }
+  /** SQL 内容实际占用的高度（含折行），由 CM 的高度树测量，与当前框高无关。
+   *  注意不能用 getScrollInfo().height：框比内容高时 scrollHeight 会被夹到框高
+   *  （收起瞬间框还停在 workspace 的 200px），会把 1 行 SQL 误判成需要 56px。
+   *  heightAtLine(lineCount, 'local') 越界会 clamp 到末行并返回文档底部 = 内容真高
+   *  （已含顶部 padding），再补一份底部 padding。 */
+  function measureContentHeight() {
+    const SQL_EDITOR_LINES_PADDING = 4; // .CodeMirror-lines 底部内边距
+    return Math.ceil(
+      editor.heightAtLine(editor.lineCount(), 'local') + SQL_EDITOR_LINES_PADDING
+    );
+  }
+
+  /** compact 态目标高度：贴合内容，但封顶在 compact 上限。 */
+  function compactTargetHeight() {
+    return Math.min(measureContentHeight(), SQL_EDITOR_COMPACT_HEIGHT);
+  }
 
   function updateOverflowBadge() {
-    const lines = lineCount();
-    const overflow = lines - SQL_EDITOR_COMPACT_LINE_THRESHOLD;
-    if (overflow > 0) {
+    const hiddenPx = measureContentHeight() - SQL_EDITOR_COMPACT_HEIGHT;
+    const overflow = hiddenPx > 1;
+    group.classList.toggle('sql-has-overflow', overflow);
+    if (overflow) {
       badge.classList.add('is-visible');
       const countEl = badge.querySelector('.sql-overflow-badge-count');
-      if (countEl) countEl.textContent = '+' + overflow + ' 行';
+      if (countEl) {
+        // 按可视行高换算被折叠掉的行数，折行的长行也能算准
+        const lineH = editor.defaultTextHeight() || 18;
+        const hiddenRows = Math.max(1, Math.round(hiddenPx / lineH));
+        countEl.textContent = '+' + hiddenRows + ' 行';
+      }
     } else {
       badge.classList.remove('is-visible');
     }
@@ -3004,7 +3102,7 @@ function setupSqlEditorTwoState(tabId, editor, executeBtn) {
     group.setAttribute('data-sql-state', next);
     const targetPx = next === 'workspace'
       ? clampWorkspaceHeight(readWorkspaceHeightFromVar())
-      : SQL_EDITOR_COMPACT_HEIGHT;
+      : compactTargetHeight();
     applyHeight(targetPx);
     // 切换瞬间触发一次 refresh 让 CM 立刻重新测量 viewport，
     // 等 transition 结束后再 refresh 一次校准滚动位置 / 光标行高
@@ -3042,12 +3140,28 @@ function setupSqlEditorTwoState(tabId, editor, executeBtn) {
   // ─── 触发钩子 ─────────────────────────────────────────────
   editor.on('focus', toWorkspace);
 
+  // 失焦即收起：焦点离开 SQL 编辑器就贴合内容 compact，不必等执行完
+  editor.on('blur', () => {
+    // 拖 resize 手柄会让编辑器短暂失焦，拖拽期间别收
+    if (document.body.classList.contains('sql-resize-dragging')) return;
+    // 延一拍再判：焦点可能只是转到自动补全弹层，hasFocus 仍为 true
+    window.setTimeout(() => {
+      if (editor.hasFocus()) return;
+      if (document.body.classList.contains('sql-resize-dragging')) return;
+      toCompact();
+    }, 0);
+  });
+
   editor.on('change', (cm, change) => {
     updateOverflowBadge();
     // 区分用户输入 vs 程序 setValue：origin 为 'setValue' 说明是 GUI builder
     // / loadTableData 写进来的，不强制展开，让用户决定何时看
     if (change && change.origin && change.origin !== 'setValue') {
       toWorkspace();
+    } else if (currentState === 'compact') {
+      // 程序写入且当前收起：按新内容重新贴合 compact 高度
+      applyHeight(compactTargetHeight());
+      editor.refresh();
     }
   });
 
@@ -3473,6 +3587,11 @@ function initTabSqlQuery(tabId, queryType = 'mysql') {
       setResultStatus(tabId, result, source);
       updateDataPager(tabId, result, source);
       await renderTableData(result.data, dataHeaderRow, dataBody, queryType, source);
+      
+      // 可翻页查询的总行数交给后台统计，避免大表 COUNT 阻塞执行结果的展示。
+      if (usePaged) {
+        startAsyncCount(tabId, activeTab.connectionId, activeTab.dbName, sql);
+      }
       
       addToHistory(sql);
       

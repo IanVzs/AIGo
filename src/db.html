@@ -98,8 +98,9 @@
       /* 高度由 JS 调 editor.setSize(null, px) 控制，写到 .CodeMirror 的 inline style.height；
          CSS 这边只挂 transition（在 .CodeMirror 主规则里），实现状态切换/拖拽时的平滑过渡。
          CSS 变量 --sql-workspace-height 由 resize 手柄写入，供 JS 读取并喂给 setSize。 */
-      /* compact 态底部渐隐遮罩：暗示"还有内容、点击展开" */
-      .unified-input-group[data-sql-state="compact"]::after {
+      /* compact 态底部渐隐遮罩：仅当内容确实溢出（.sql-has-overflow 由 JS 按内容高度打）
+         时才显示，暗示"还有内容、点击展开"；短 SQL 收起后贴合内容，不加误导性遮罩 */
+      .unified-input-group[data-sql-state="compact"].sql-has-overflow::after {
         content: '';
         position: absolute;
         left: 0;
@@ -110,7 +111,7 @@
         background: linear-gradient(to bottom, transparent, var(--bg-primary) 90%);
         z-index: 1;
       }
-      /* 行数溢出徽章：仅 compact 且 lineCount > 阈值时由 JS 控制显示 */
+      /* 行数溢出徽章：仅 compact 且内容高度超过 compact 上限时由 JS 控制显示 */
       .sql-overflow-badge {
         position: absolute;
         right: 6px;
