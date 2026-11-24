@@ -161,8 +161,7 @@ fn sql_can_be_subquery_wrapped(sql: &str) -> bool {
     matches!(first_sql_keyword(sql).as_str(), "SELECT" | "WITH")
 }
 
-#[tauri::command]
-pub async fn get_databases(
+fn get_databases_inner(
     app: AppHandle,
     connection_id: String,
 ) -> Result<Vec<DatabaseInfo>, String> {
@@ -282,7 +281,18 @@ pub async fn get_databases(
 }
 
 #[tauri::command]
-pub async fn get_table_structure(
+pub async fn get_databases(
+    app: AppHandle,
+    connection_id: String,
+) -> Result<Vec<DatabaseInfo>, String> {
+    // postgres / mysql / redis 都是同步阻塞库；放到 blocking 线程池，
+    // 否则 async 命令跑在 tokio worker 上，postgres 内部再 block_on 会 panic。
+    tauri::async_runtime::spawn_blocking(move || get_databases_inner(app, connection_id))
+        .await
+        .map_err(|e| format!("任务执行失败: {}", e))?
+}
+
+fn get_table_structure_inner(
     app: AppHandle,
     connection_id: String,
     db_name: String,
@@ -367,23 +377,40 @@ pub async fn get_table_structure(
         let mut client = acquire_pg_for_command(&app, &connection_id, &db_name)?;
         let rows = client
             .query(
-                "SELECT column_name, data_type, character_maximum_length, \
-                        is_nullable, column_default, \
-                        EXISTS (\
-                            SELECT 1 FROM information_schema.table_constraints tc \
-                            JOIN information_schema.key_column_usage kcu \
-                              ON kcu.constraint_name = tc.constraint_name \
-                             AND kcu.table_schema = tc.table_schema \
-                            WHERE tc.constraint_type = 'PRIMARY KEY' \
-                              AND tc.table_name = c.table_name \
-                              AND tc.table_schema = c.table_schema \
-                              AND kcu.column_name = c.column_name\
-                        ) AS is_primary, \
-                        column_comment \
-                 FROM information_schema.columns c \
-                 WHERE table_name = $1 \
-                   AND table_schema NOT IN ('pg_catalog','information_schema') \
-                 ORDER BY ordinal_position",
+                r#"
+                SELECT
+                    c.column_name::text,
+                    c.data_type::text,
+                    c.character_maximum_length,
+                    c.is_nullable::text,
+                    c.column_default,
+                    EXISTS (
+                        SELECT 1
+                        FROM information_schema.table_constraints tc
+                        JOIN information_schema.key_column_usage kcu
+                          ON kcu.constraint_name = tc.constraint_name
+                         AND kcu.table_schema = tc.table_schema
+                         AND kcu.table_name = tc.table_name
+                        WHERE tc.constraint_type = 'PRIMARY KEY'
+                          AND tc.table_name = c.table_name
+                          AND tc.table_schema = c.table_schema
+                          AND kcu.column_name = c.column_name
+                    ) AS is_primary,
+                    d.description AS column_comment
+                FROM information_schema.columns c
+                LEFT JOIN pg_catalog.pg_class cls
+                       ON cls.relname = c.table_name
+                      AND cls.relnamespace = (
+                          SELECT oid FROM pg_catalog.pg_namespace
+                          WHERE nspname = c.table_schema
+                      )
+                LEFT JOIN pg_catalog.pg_description d
+                       ON d.objoid = cls.oid
+                      AND d.objsubid = c.ordinal_position
+                WHERE c.table_name = $1
+                  AND c.table_schema NOT IN ('pg_catalog', 'information_schema')
+                ORDER BY c.ordinal_position
+                "#,
                 &[&table_name],
             )
             .map_err(|e| format!("查询 PG 表结构失败: {}", e))?;
@@ -426,7 +453,20 @@ pub async fn get_table_structure(
 }
 
 #[tauri::command]
-pub async fn get_table_data(
+pub async fn get_table_structure(
+    app: AppHandle,
+    connection_id: String,
+    db_name: String,
+    table_name: String,
+) -> Result<Vec<TableField>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_table_structure_inner(app, connection_id, db_name, table_name)
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {}", e))?
+}
+
+fn get_table_data_inner(
     app: AppHandle,
     connection_id: String,
     db_name: String,
@@ -557,6 +597,22 @@ pub async fn get_table_data(
     }
 }
 
+#[tauri::command]
+pub async fn get_table_data(
+    app: AppHandle,
+    connection_id: String,
+    db_name: String,
+    table_name: String,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> Result<TableDataResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        get_table_data_inner(app, connection_id, db_name, table_name, limit, offset)
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {}", e))?
+}
+
 /// PG 标识符引用：双引号包裹并对内部双引号转义。
 fn quote_pg_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
@@ -585,8 +641,7 @@ fn pg_simple_rows_to_json(msgs: &[SimpleQueryMessage]) -> Vec<serde_json::Value>
     rows
 }
 
-#[tauri::command]
-pub async fn execute_sql_query(
+fn execute_sql_query_inner(
     app: AppHandle,
     connection_id: String,
     db_name: String,
@@ -696,6 +751,20 @@ pub async fn execute_sql_query(
 }
 
 #[tauri::command]
+pub async fn execute_sql_query(
+    app: AppHandle,
+    connection_id: String,
+    db_name: String,
+    sql: String,
+) -> Result<TableDataResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_sql_query_inner(app, connection_id, db_name, sql)
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {}", e))?
+}
+
+#[tauri::command]
 pub async fn generate_sql_from_nl(
     connection_id: String,
     _db_name: String,
@@ -747,8 +816,7 @@ fn strip_code_fences(s: &str) -> String {
 }
 
 /// 按需拉取某个 PG 数据库的表列表（前端展开"非默认 db"时使用 lazy 加载）。
-#[tauri::command]
-pub async fn get_pg_tables(
+fn get_pg_tables_inner(
     app: AppHandle,
     connection_id: String,
     db_name: String,
@@ -771,11 +839,21 @@ pub async fn get_pg_tables(
     Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect())
 }
 
+#[tauri::command]
+pub async fn get_pg_tables(
+    app: AppHandle,
+    connection_id: String,
+    db_name: String,
+) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || get_pg_tables_inner(app, connection_id, db_name))
+        .await
+        .map_err(|e| format!("任务执行失败: {}", e))?
+}
+
 /// 把任意"返回行"的 SQL 包成子查询执行，附带 COUNT(*) 拿总行数。
 /// 用于数据 tab 的翻页：无论用户写的 SQL 是 `SELECT *` 还是带 WHERE/ORDER BY 的复杂查询，
 /// 翻页都按 "外层 LIMIT/OFFSET 包子查询" 的方式重跑，保证翻页和实际 SQL 状态联动。
-#[tauri::command]
-pub async fn execute_sql_paged(
+fn execute_sql_paged_inner(
     app: AppHandle,
     connection_id: String,
     db_name: String,
@@ -866,6 +944,22 @@ pub async fn execute_sql_paged(
     } else {
         Err("分页执行仅支持 SQL 数据库（MySQL / PostgreSQL）".to_string())
     }
+}
+
+#[tauri::command]
+pub async fn execute_sql_paged(
+    app: AppHandle,
+    connection_id: String,
+    db_name: String,
+    sql: String,
+    limit: u32,
+    offset: u32,
+) -> Result<TableDataResponse, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_sql_paged_inner(app, connection_id, db_name, sql, limit, offset)
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {}", e))?
 }
 
 fn mysql_value_to_json(v: mysql::Value) -> serde_json::Value {

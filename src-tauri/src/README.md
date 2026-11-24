@@ -43,7 +43,7 @@ src-tauri/src/
 2. 使用 `#[tauri::command]` 标记函数。
 3. 在 `commands/mod.rs` 中导出模块。
 4. 在 `lib.rs` 的 `invoke_handler` 中注册。
-5. 涉及阻塞 I/O 时使用 `tokio::task::spawn_blocking`。
+5. 涉及阻塞 I/O 时使用 `tokio::task::spawn_blocking`（或 `tauri::async_runtime::spawn_blocking`）。数据库 command 的惯例是：把原函数改名为 `xxx_inner`（同步），`#[tauri::command]` 只保留 async 壳子，在壳子里 `spawn_blocking` 调 `xxx_inner`。`postgres` crate 内部会自己 `block_on`，在 tokio worker 线程上直接调会 panic（`Cannot start a runtime from within a runtime`）。
 
 ## 添加新的 Agent 工具
 

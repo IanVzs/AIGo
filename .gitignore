@@ -25,6 +25,7 @@ src-tauri/tauri.conf.json
 
 # Editor directories and files
 .vscode/*
+.workbuddy/
 !.vscode/extensions.json
 .idea
 .DS_Store

@@ -3755,15 +3755,42 @@ function getFieldsConfigKey(activeTab) {
 }
 
 /**
+ * 没有用户自定义排序时的默认列顺序：
+ * 主键 / id 放前面，创建/更新/删除时间等审计列放最后，其余保持数据库物理列顺序（ordinal_position）。
+ */
+function buildDefaultFieldOrder(columns, tab) {
+  const list = Array.from(columns || []);
+  const pk = new Set((tab && tab.primaryKeyColumns) || []);
+  const head = [];
+  const tail = [];
+  const body = [];
+  const auditRe = /(^|_)(created?|updated?|modified?|deleted?)(_?(at|time|date|on))?$/i;
+
+  list.forEach(function(col) {
+    const name = String(col);
+    if (pk.has(name) || /^id$/i.test(name)) {
+      head.push(name);
+    } else if (auditRe.test(name)) {
+      tail.push(name);
+    } else {
+      body.push(name);
+    }
+  });
+  return head.concat(body, tail);
+}
+
+/**
  * 将已保存的字段显示配置与当前结果集（或表）的列名对齐：新增列默认显示，已删除列从配置中剔除，
  * 用户曾隐藏的列在仍存在时保持隐藏。
  */
-function mergeSavedFieldsWithCurrentColumns(savedConfig, currentColumns) {
+function mergeSavedFieldsWithCurrentColumns(savedConfig, currentColumns, preferredOrder) {
   if (!currentColumns || currentColumns.length === 0) {
     return { visibleFields: [], fieldOrder: [], allFields: [] };
   }
   const savedVisible = savedConfig.visibleFields || [];
-  const savedOrder = savedConfig.fieldOrder || [];
+  const savedOrder = (savedConfig.fieldOrder && savedConfig.fieldOrder.length)
+    ? savedConfig.fieldOrder
+    : (preferredOrder || []);
   const savedAll = savedConfig.allFields || [];
   const cw = savedConfig.columnWidths && typeof savedConfig.columnWidths === 'object' && !Array.isArray(savedConfig.columnWidths)
     ? savedConfig.columnWidths
@@ -3826,7 +3853,9 @@ async function loadFieldsConfig(activeTab, currentColumns) {
   const columnWidths =
     rawCw && typeof rawCw === 'object' && !Array.isArray(rawCw) ? rawCw : {};
 
-  const merged = mergeSavedFieldsWithCurrentColumns(savedConfig, currentColumns);
+  const hasSavedOrder = Array.isArray(savedConfig.fieldOrder) && savedConfig.fieldOrder.length > 0;
+  const preferredOrder = hasSavedOrder ? [] : buildDefaultFieldOrder(currentColumns, activeTab);
+  const merged = mergeSavedFieldsWithCurrentColumns(savedConfig, currentColumns, preferredOrder);
 
   const prunedWidths = {};
   Object.keys(columnWidths).forEach(function(k) {

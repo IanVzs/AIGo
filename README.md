@@ -197,9 +197,11 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ```bash
 git clone <你的仓库地址>
 cd aigo
-npm install
+make init     # 一键补齐工具链与依赖（Windows 走 winget/Chocolatey）
 make run      # 首次启动会自动复制配置模板 + 生成图标
 ```
+
+> `make init` 会检测并安装缺失的 Node.js 18+、Rust stable、Visual Studio C++ Build Tools（Windows）、WebView2、NSIS，然后跑 `npm install`；已安装的工具会自动跳过。Windows 还需先装好 GNU make（如 `choco install make -y`）。
 
 ---
 
@@ -221,12 +223,14 @@ make build
 
 > **注意**：macOS / Windows 安装包只能在对应系统上编。aigo 当前未提供 CI 自动构建，要打跨平台得在对应机器或 CI 上跑。
 
+Windows 上默认打 NSIS 包；改打 MSI：`make build WIN_BUNDLE_TARGET=msi`（需 WiX Toolset 3，`make init` 指定该目标时会自动安装）。本地生成的 `tauri.conf.json` 会按当前平台自动修正 `bundle.targets`。
+
 ---
 
-### 一键装到本机（Linux）
+### 一键装到本机
 
 ```bash
-make install   # build 完自动 dnf install / apt install
+make install   # Windows: 静默安装 MSI/NSIS；Linux: dnf/apt 安装 RPM/DEB；macOS: 打开 DMG
 ```
 
 ---
