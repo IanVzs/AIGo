@@ -28,6 +28,14 @@ if (process.platform === "win32") {
   fs.mkdirSync(tmpDir, { recursive: true });
   process.env.TEMP = tmpDir;
   process.env.TMP = tmpDir;
+
+  // 本机 WebView2 运行时（158.0.4370.45）从项目目录启动 dev 版 exe 时，
+  // 用默认数据目录（%LOCALAPPDATA%\com.ian.ai-go\EBWebView）会在
+  // msedge.dll 里 0x80000003 崩溃，窗口纯白无报错；安装版不受影响。
+  // 给 dev 进程指定独立数据目录即可恢复（实测无需禁用 GPU）。
+  if (process.argv.slice(2).includes("dev")) {
+    process.env.WEBVIEW2_USER_DATA_FOLDER = path.join(tmpDir, "webview2-profile");
+  }
 }
 
 const r = spawnSync(npmCmd, process.argv.slice(2), {
