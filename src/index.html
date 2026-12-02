@@ -127,9 +127,9 @@
 
       <div class="app-body">
         <aside class="sidebar">
-          <div class="nav-item active" data-tab="chat" title="Chat">
+          <div class="nav-item active" data-tab="tools" title="Tools">
             <svg class="nav-icon" viewBox="0 0 24 24">
-              <path d="M21 6h-2v9H6v2c0 .55.45 1 1 1h11l4 4V7c0-.55-.45-1-1-1zm-4 6V3c0-.55-.45-1-1-1H3c-.55 0-1 .45-1 1v14l4-4h10c.55 0 1-.45 1-1z"></path>
+              <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6-7.8 7.8-1.6-1.6a1 1 0 0 0-1.4 0l-2.3 2.3a1 1 0 0 0 0 1.4l2.6 2.6a1 1 0 0 0 1.4 0l2.3-2.3a1 1 0 0 0 0-1.4l-1.6-1.6 7.8-7.8 1.6 1.6a1 1 0 0 0 1.4 0l2.3-2.3a1 1 0 0 0 0-1.4l-2.6-2.6a1 1 0 0 0-1.4 0z"/>
             </svg>
           </div>
           <div class="nav-item" data-tab="db" title="Database">
@@ -139,9 +139,9 @@
               <path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/>
             </svg>
           </div>
-          <div class="nav-item" data-tab="tools" title="Tools">
+          <div class="nav-item" data-tab="chat" title="Chat">
             <svg class="nav-icon" viewBox="0 0 24 24">
-              <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6-7.8 7.8-1.6-1.6a1 1 0 0 0-1.4 0l-2.3 2.3a1 1 0 0 0 0 1.4l2.6 2.6a1 1 0 0 0 1.4 0l2.3-2.3a1 1 0 0 0 0-1.4l-1.6-1.6 7.8-7.8 1.6 1.6a1 1 0 0 0 1.4 0l2.3-2.3a1 1 0 0 0 0-1.4l-2.6-2.6a1 1 0 0 0-1.4 0z"/>
+              <path d="M21 6h-2v9H6v2c0 .55.45 1 1 1h11l4 4V7c0-.55-.45-1-1-1zm-4 6V3c0-.55-.45-1-1-1H3c-.55 0-1 .45-1 1v14l4-4h10c.55 0 1-.45 1-1z"></path>
             </svg>
           </div>
           <div class="nav-item" data-tab="settings" title="Settings">
@@ -154,13 +154,13 @@
         </aside>
 
         <main class="content">
-          <div id="chat" class="page active">
+          <div id="chat" class="page">
             <iframe data-src="chat.html" frameborder="0" id="chat-iframe"></iframe>
           </div>
           <div id="db" class="page">
             <iframe data-src="db.html" frameborder="0" id="db-iframe"></iframe>
           </div>
-          <div id="tools" class="page">
+          <div id="tools" class="page active">
             <iframe data-src="tools.html" frameborder="0" id="tools-iframe"></iframe>
           </div>
           <div id="settings" class="page">
@@ -184,7 +184,7 @@
       };
 
       let hoverTimeout = null;
-      let currentTab = 'chat';
+      let currentTab = 'tools';
 
       document.addEventListener('DOMContentLoaded', function() {
         /* 标题栏 / resize 热区是非关键 UI，包 try 确保即使挂载失败也不挡住下面的 iframe 加载 */
@@ -228,6 +228,18 @@
         const targetPage = document.getElementById(tabId);
         if (targetPage) targetPage.classList.add('active');
         sendThemeToIframe(tabId);
+        sendChatVisibility();
+      }
+
+      /* Chat 页的 dsh 是原生子 WebView，必须随 tab 切换显隐 */
+      function sendChatVisibility() {
+        const chatIframe = iframes['chat'];
+        if (chatIframe && chatIframe.contentWindow) {
+          chatIframe.contentWindow.postMessage({
+            type: 'dshVisibility',
+            visible: currentTab === 'chat'
+          }, '*');
+        }
       }
 
       function applyTheme(theme) { currentTheme = ThemeManager.applyTheme(theme); }
@@ -257,6 +269,7 @@
             iframe.onload = function() {
               iframe.classList.add('loaded');
               sendThemeToIframe(iframe.id.replace('-iframe', ''));
+              if (iframe.id === 'chat-iframe') sendChatVisibility();
             };
           }
         });
@@ -285,6 +298,8 @@
             const iframeId = event.data.iframeId;
             sendThemeToIframe(iframeId.replace('-iframe', ''));
             sendFontsToIframe(iframeId.replace('-iframe', ''));
+          } else if (event.data && event.data.type === 'dshReady') {
+            sendChatVisibility();
           } else if (event.data && event.data.type === 'themeChange') {
             const newTheme = event.data.theme;
             applyTheme(newTheme);

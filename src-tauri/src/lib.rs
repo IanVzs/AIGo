@@ -148,6 +148,7 @@ pub fn run() {
     crate::ai::init_ai();
 
     tauri::Builder::default()
+        .manage(commands::DshState::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
@@ -233,6 +234,14 @@ pub fn run() {
             commands::probe::start_probe_loop,
             commands::probe::stop_probe_loop,
             commands::probe::probe_connection_now,
+            // DeepSeek Harness（dsh web）内嵌
+            commands::dsh::dsh_status,
+            commands::dsh::dsh_connect,
+            commands::dsh::dsh_show,
+            commands::dsh::dsh_hide,
+            commands::dsh::dsh_close,
+            commands::dsh::dsh_launch,
+            commands::dsh::dsh_open_browser,
         ])
         .run(tauri::generate_context!())
         .expect("error running tauri application");
