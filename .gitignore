@@ -16,6 +16,9 @@ dist
 dist-ssr
 *.local
 
+# Windows 构建临时目录（run-npm.mjs 把 TEMP/TMP 指到这里，避免写系统 Temp）
+.build-tmp/
+
 # 图标：仓库只保留 src/assets/app-icon-1024.png；其余由 npm run icons 生成（见 scripts/）
 src/assets/app-icon.png
 src-tauri/icons/
