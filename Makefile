@@ -70,7 +70,9 @@ release: build sign
 	@echo release done.
 
 # 用法: make set-version VERSION=1.0.2
-# 同步写入: package.json, Cargo.toml, tauri.conf.json（本地）, tauri.conf.json.template, settings.html, Cargo.lock
+# 同步写入: package.json, Cargo.toml, Cargo.lock, settings.html（兜底文案）
+# tauri.conf.json(.template) 的 version 固定为 "../package.json"，
+# 打包版本自动等于 package.json，不需要（也不应该）在这里写死。
 set-version:
 	@node scripts/set-version.mjs --version $(VERSION)
 
