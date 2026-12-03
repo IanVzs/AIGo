@@ -84,9 +84,41 @@ fn forbidden_data_targets() -> Vec<PathBuf> {
     ] {
         push(&mut set, PathBuf::from(p));
     }
+    // Windows：所有已存在盘符的根 + 系统目录
+    #[cfg(windows)]
+    {
+        for letter in b'a'..=b'z' {
+            let root = PathBuf::from(format!("{}:\\", letter as char));
+            if root.exists() {
+                push(&mut set, root);
+            }
+        }
+        for key in ["WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+            if let Some(v) = std::env::var_os(key) {
+                push(&mut set, PathBuf::from(v));
+            }
+        }
+    }
+    // macOS：系统目录
+    #[cfg(target_os = "macos")]
+    {
+        for p in ["/Applications", "/System", "/Library", "/private/var", "/Users/Shared"] {
+            push(&mut set, PathBuf::from(p));
+        }
+    }
     if let Some(home) = dirs::home_dir() {
         push(&mut set, home.clone());
+        // 各平台家目录下的系统 / 用户数据目录
+        #[cfg(not(windows))]
         for rel in [".config", ".local", ".local/share", ".local/state", ".cache"] {
+            push(&mut set, home.join(rel));
+        }
+        #[cfg(windows)]
+        for rel in ["AppData", "Documents", "Desktop", "Downloads", "OneDrive"] {
+            push(&mut set, home.join(rel));
+        }
+        #[cfg(target_os = "macos")]
+        for rel in ["Library", "Applications", "Documents", "Desktop", "Downloads"] {
             push(&mut set, home.join(rel));
         }
     }

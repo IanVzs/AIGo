@@ -626,10 +626,22 @@ fn default_run_command_cwd() -> PathBuf {
 
 /// 模型常把「无所谓在哪跑」的命令挂到根目录或临时目录；这些不算有效项目 cwd。
 fn is_neutral_run_cwd(path: &str) -> bool {
-    matches!(
-        path.trim(),
-        "/" | "/tmp" | "/var/tmp" | "/private/tmp" | "." | "./"
-    )
+    let t = path.trim();
+    if matches!(t, "/" | "/tmp" | "/var/tmp" | "/private/tmp" | "." | "./") {
+        return true;
+    }
+    // Windows 盘符根（C:\、D:/、C: …）同属中性路径
+    #[cfg(windows)]
+    {
+        let lower = t.to_lowercase();
+        let b = lower.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            if lower[2..].trim_matches(['\\', '/']).is_empty() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 解析 `run_command` 的 cwd。
@@ -656,7 +668,16 @@ fn resolve_run_command_cwd(requested: Option<&str>) -> Result<PathBuf, String> {
     if !candidate.is_dir() {
         return Ok(fallback);
     }
-    Ok(candidate.canonicalize().unwrap_or(fallback))
+    let resolved = candidate
+        .canonicalize()
+        .unwrap_or_else(|_| fallback.clone());
+    // 系统临时目录（自定义 $TMPDIR、%TEMP% …）在任何平台都算中性路径
+    let sys_temp = std::env::temp_dir();
+    let sys_temp = sys_temp.canonicalize().unwrap_or(sys_temp);
+    if resolved == sys_temp {
+        return Ok(fallback);
+    }
+    Ok(resolved)
 }
 
 fn tool_list_dir(request: &AgentToolRequest) -> Result<AgentToolResult, String> {
@@ -760,6 +781,95 @@ fn tool_write_file(request: &AgentToolRequest) -> Result<AgentToolResult, String
     })
 }
 
+// ============================================================================
+// 跨平台子进程构造（run_command 与 MCP server 共用）
+// ============================================================================
+
+/// 子进程环境白名单。
+///
+/// 直接 `env_clear()` 后只回填 PATH/HOME/LANG 三个变量在 Windows 上行不通：
+/// node/npm 系工具缺 `SYSTEMROOT`/`TEMP`/`USERPROFILE` 会直接启动失败；且
+/// MCP server 常需联网，代理与 CA 证书变量也被清掉了。折中：白名单保留
+/// 运行必需与联网常用的变量，其余丢弃，维持最小暴露面。
+fn sanitized_child_env() -> Vec<(String, String)> {
+    const EXACT_KEYS: &[&str] = &[
+        // 通用
+        "PATH", "LANG", "TERM",
+        // Unix
+        "HOME", "TMPDIR",
+        // Windows（node/npm 系必需）
+        "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SYSTEMROOT", "SYSTEMDRIVE",
+        "COMSPEC", "TEMP", "TMP", "PATHEXT", "APPDATA", "LOCALAPPDATA",
+        "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+        "USERNAME", "USERDOMAIN", "COMPUTERNAME", "NUMBER_OF_PROCESSORS",
+        "OS", "PROCESSOR_ARCHITECTURE",
+        // 联网（MCP server / 代理 / 自定义 CA）
+        "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    ];
+    const PREFIX_KEYS: &[&str] = &["LC_", "XDG_"];
+    std::env::vars()
+        .filter(|(k, _)| {
+            EXACT_KEYS.iter().any(|e| k.eq_ignore_ascii_case(e))
+                || PREFIX_KEYS.iter().any(|p| k.starts_with(p))
+        })
+        .collect()
+}
+
+/// 构造跨平台子进程命令。
+///
+/// Windows 的 CreateProcess 只解析 `.exe`：`npx`/`uvx` 这类实为 `.cmd` 脚本
+/// 的命令直接 spawn 会得到 ENOENT。这里在 Windows 上按 PATHEXT 显式解析，
+/// 命中 `.cmd`/`.bat` 时包一层 `cmd /C`。其他平台原样返回。
+fn build_child_command(program: &str, args: &[String]) -> Command {
+    #[cfg(windows)]
+    {
+        if let Some(resolved) = resolve_windows_program(program) {
+            let lower = resolved.to_lowercase();
+            if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+                let mut c = Command::new("cmd");
+                c.arg("/C").arg(resolved).args(args);
+                return c;
+            }
+            let mut c = Command::new(resolved);
+            c.args(args);
+            return c;
+        }
+        // 解析不到（或调用方显式给了路径/扩展名）：按原样构造，让 spawn 报出原始错误。
+    }
+    let mut c = Command::new(program);
+    c.args(args);
+    c
+}
+
+/// 在 PATH 里按 PATHEXT 解析裸命令名；带路径分隔符或扩展名的输入不处理。
+#[cfg(windows)]
+fn resolve_windows_program(program: &str) -> Option<String> {
+    if program.contains('\\') || program.contains('/') {
+        return None;
+    }
+    if std::path::Path::new(program).extension().is_some() {
+        return None;
+    }
+    let path_exts: Vec<String> = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+        .split(';')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let path_var = std::env::var("PATH").unwrap_or_default();
+    for dir in path_var.split(';').filter(|s| !s.is_empty()) {
+        for ext in &path_exts {
+            let candidate = format!("{}\\{}{}", dir, program, ext);
+            if std::path::Path::new(&candidate).is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn tool_run_command(request: &AgentToolRequest) -> Result<AgentToolResult, String> {
     let command =
         string_arg(&request.args, "command").ok_or_else(|| "缺少 command 参数".to_string())?;
@@ -780,19 +890,10 @@ fn tool_run_command(request: &AgentToolRequest) -> Result<AgentToolResult, Strin
     let parts = split_command_line(&command)?;
     let (program, args) = parts.split_first().ok_or_else(|| "命令为空".to_string())?;
 
-    let mut child = Command::new(program)
-        .args(args)
+    let mut child = build_child_command(program, args)
         .current_dir(&cwd)
         .env_clear()
-        .env(
-            "PATH",
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
-        )
-        .env("HOME", std::env::var("HOME").unwrap_or_default())
-        .env(
-            "LANG",
-            std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".to_string()),
-        )
+        .envs(sanitized_child_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1147,21 +1248,12 @@ fn spawn_mcp_server(server: &AgentMcpServerConfig) -> Result<std::process::Child
     if let Some(reason) = blocked_command_reason(&command_line) {
         return Err(reason);
     }
-    let mut cmd = Command::new(&server.command);
-    cmd.args(&server.args)
-        .stdin(Stdio::piped())
+    let mut cmd = build_child_command(&server.command, &server.args);
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear()
-        .env(
-            "PATH",
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
-        )
-        .env("HOME", std::env::var("HOME").unwrap_or_default())
-        .env(
-            "LANG",
-            std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".to_string()),
-        )
+        .envs(sanitized_child_env())
         .envs(server.env.iter());
     if let Some(cwd) = server.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
         cmd.current_dir(cwd);
@@ -1346,7 +1438,12 @@ fn split_command_line(command: &str) -> Result<Vec<String>, String> {
             continue;
         }
         if ch == '\\' {
-            escaped = true;
+            if cfg!(windows) {
+                // Windows 上 `\` 是路径分隔符，必须原样保留
+                cur.push(ch);
+            } else {
+                escaped = true;
+            }
             continue;
         }
         if let Some(q) = quote {
@@ -1394,6 +1491,16 @@ fn blocked_command_reason(command: &str) -> Option<String> {
         || lower.starts_with("poweroff")
         || lower.starts_with("kill -9")
         || lower.starts_with("pkill")
+        // Windows / PowerShell 同类危险命令
+        || lower.starts_with("rd /s")
+        || lower.starts_with("rmdir /s")
+        || lower.starts_with("del /s")
+        || lower.starts_with("del /f")
+        || lower.starts_with("erase /s")
+        || lower.starts_with("format")
+        || lower.starts_with("diskpart")
+        || lower.starts_with("reg delete")
+        || (lower.starts_with("remove-item") && lower.contains("recurse"))
     {
         return Some("命令命中高风险拦截规则，请手动在终端执行".to_string());
     }

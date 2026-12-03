@@ -47,6 +47,7 @@ dependencies = [
  "base64 0.22.1",
  "curl",
  "dirs 5.0.1",
+ "gtk",
  "mysql",
  "native-tls",
  "once_cell",
