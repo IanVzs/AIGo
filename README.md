@@ -9,8 +9,8 @@
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#-下载与安装)
 [![License](https://img.shields.io/badge/license-TBD-blue)](#-许可证)
 
-聊 AI + 本地 Agent · 管 MySQL/PostgreSQL/Redis · 写 SQL · 一堆开发者小工具  
-**原生 Rust 内核 · 零外部后端依赖 · 离线可用 · 启动 ~1 秒**
+内嵌 DeepSeek Harness · 管 MySQL/PostgreSQL/Redis · 写 SQL · 一堆开发者小工具  
+**原生 Rust 内核 · 离线可用 · 启动 ~1 秒 · Chat 内嵌 dsh**
 
 </div>
 
@@ -20,13 +20,13 @@
 
 aigo 不是又一个 Electron 套壳的工具站。
 
-它用 **Tauri 2** 跑系统 WebView 渲染前端，**所有重活全部由 Rust 处理**——数据库连接池、HTTP 请求、AI 调用、连接探活、Agent 工具执行与权限审批、文件管理……前端只负责画 UI。
+它用 **Tauri 2** 跑系统 WebView 渲染前端，**所有重活全部由 Rust 处理**——数据库连接池、HTTP 请求、AI 调用与 SQL 生成、连接探活、dsh 内嵌生命周期、文件管理……前端只负责画 UI。
 
 最终产物：
 
 - **Linux 上 `.rpm` / `.deb` 大约 10 MB**（同等功能的 Electron 应用通常 200 MB+）
 - 启动到可交互**约 1 秒**
-- 完全离线可用，**不依赖任何 Python / Node 后台进程**
+- 完全离线可用；除 Chat 依赖本地 `dsh web`（Node 进程）外，其余功能**不依赖任何 Python / Node 后台进程**
 - 一切配置文件存在你自己指定的目录里，**支持一键迁移**
 
 ---
@@ -37,35 +37,30 @@ aigo 不是又一个 Electron 套壳的工具站。
 <tr>
 <td width="50%" valign="top">
 
-### AI 助手 · 真正能用的那种
+### Chat · 内嵌 DeepSeek Harness
 
-不只是塞个 ChatGPT 入口。aigo 内置完整的 **LLM 调用层**：
+聊天页不再自己实现对话，而是把 **dsh（DeepSeek Harness）** 直接嵌进应用：
 
-- **OpenAI 兼容协议**，可对接 DeepSeek / 火山 / Kimi / OpenAI / Claude 兼容网关
-- **流式输出 + 一键停止**：回答逐字吐出，生成中发送键变「停止」，中断后保留已生成内容
-- **思考模式**：支持的模型（如 `deepseek-reasoner`）单独展示推理过程，可折叠
-- **多轮对话 + 会话历史**：完整上下文，左侧列表切换 / 重载 / 新建；自动持久化，支持搜索、置顶、重命名、归档、删除、清空
-- **逐对话选模型**：单独锁定一个已配置模型或交给主备链自动选择，回答上标注实际使用的模型
-- **系统提示词 / 角色设定**：每个对话单独配置，约束 AI 身份与风格
-- **消息级操作**：重新生成 / 失败重试 / 编辑并重发 / 复制 / 删除 / 整段导出 Markdown
-- **多模型主备链 + 健康度感知**：主挂自动切备用 #1 → #2 → ……，连续失败的模型自动冷却降级
-- **用量统计 / 连通性测试 / API Key 自动脱敏**
+- **原生子 WebView 承载**，不是 iframe：dsh 的登录 cookie 是 `SameSite=Strict`，iframe 在打包版里必白；子 WebView 是顶层上下文，cookie 正常
+- **粘贴一次 token 即用**：把终端里 `dsh web` 打印的 `http://127.0.0.1:3080/?token=…` 粘进 Chat 页
+- **一键启动**：没在运行时点「启动 dsh web」，应用自动拉起并抓取 token
+- **登录态复用**：cookie 默认保留 30 天，之后直接打开，不必再粘 token
+- **不是长在页面里的假截图**：dsh 的位置/尺寸随窗口与 tab 实时跟随，切走自动隐藏
+- **兜底入口**：需要时可用系统浏览器打开同一地址
+
+AI 模型配置仍然保留，用于 SQL 自然语言生成等场景；旧版内置对话、轻量 Agent 循环与对话记忆已下线。
 
 </td>
 <td width="50%" valign="top">
 
-### 本地 Agent · 受控的工具循环
+### AI 能力 · 模型管理与 SQL 生成
 
-让 AI 真正动手，但每一步都攥在你手里：
+对话交给 dsh，aigo 保留自己擅长的部分：
 
-- **五种内置工具**：列目录 · 读文件 · 写文件 · 执行命令 · 调用 MCP
-- **受控循环**：模型请求工具 → 审批卡片 → Rust 后端执行 → 结果回喂模型，最多 6 轮
-- **三档审批策略**：每次确认 / 读自动写确认 / 会话信任优先
-- **信任分层**：执行一次 · 本次信任 · 永久信任 · 拒绝（永久信任可在设置撤销）
-- **可信目录沙箱**：文件读写必须落在可信目录内；命令 cwd 默认家目录，不因 `/`、`/tmp` 被拒
-- **高风险拦截**：`rm -rf` / `sudo` / `mkfs` 等后端直接挡下；命令不走 shell、带超时与输出上限
-- **Skill 自动注入**：扫描本地 `SKILL.md`，按问题匹配相关流程注入提示词
-- **MCP（stdio）**：配置 server 后，AI 经 `mcp_call` 调用，同样走审批
+- **OpenAI 兼容协议**，可对接 DeepSeek / 火山 / Kimi / OpenAI / Claude 兼容网关
+- **多模型主备链 + 健康度感知**：主挂自动切备用 #1 → #2 → ……，连续失败的模型自动冷却降级
+- **自然语言生成 SQL**：把当前表结构喂给模型，回车直出
+- **用量统计 / 连通性测试 / API Key 自动脱敏**
 
 </td>
 </tr>
@@ -115,9 +110,9 @@ aigo 不是又一个 Electron 套壳的工具站。
 - **浅色 / 深色主题**，可跟随系统；**启动前同步套用主题**，暗色下不再先白屏再变黑
 - **自绘 24 px 极简标题栏**，跨平台统一观感
 - **UI 字体 / 等宽字体可分别配置**，自动探测系统已装字体
-- **配置存储目录可迁移**——切换目录时所有数据（SQL 历史 / 文件、字段配置、数据库连接、AI 模型、Chat/Agent 配置与指标日志）一键搬家
+- **配置存储目录可迁移**——切换目录时所有数据（SQL 历史 / 文件、字段配置、数据库连接、AI 模型与指标日志、dsh 登录标记）一键搬家
 - **DevTools 默认关闭**，需要时在设置里开启
-- **跨平台**：Linux / macOS / Windows 三端通用代码路径
+- **跨平台**：Linux / macOS / Windows 共用前端与 Rust 业务逻辑；Chat 内嵌层按平台分别实现（见「架构概览」）
 
 </td>
 </tr>
@@ -239,7 +234,7 @@ make install   # Windows: 静默安装 MSI/NSIS；Linux: dnf/apt 安装 RPM/DEB�
 
 ### 配置 AI
 
-aigo 的 AI 能力（聊天、SQL 生成）都需要先配模型：
+aigo 的 AI 能力（自然语言生成 SQL、模型连通性测试）都需要先配模型：
 
 1. 启动应用 → 点底部「设置」
 2. 找到 **AI 模型** 卡片 → 点「+ 新增模型」
@@ -269,20 +264,19 @@ aigo 的 AI 能力（聊天、SQL 生成）都需要先配模型：
 3. 按 **Enter**，AI 会结合当前表名 + 字段 + 类型 + 约束生成 SQL，自动填入编辑器
 4. 检查无误后点「执行」
 
-### 使用 Chat 本地 Agent
+### 使用 Chat（DeepSeek Harness）
 
-1. 配好 AI 模型后打开「聊天」
-2. 直接提出需要本地上下文或动作的任务，例如「读一下这个文件并总结」「跑一下 cargo check」
-3. AI 若需要本地动作，会发起工具请求；界面会显示审批卡片
-4. 卡片按当前审批策略给出「执行一次 / 本次信任 / 永久信任 / 拒绝」（「本次信任」仅在“会话信任优先”策略下出现）
-5. 工具结果会回喂给模型，模型继续回答
+Chat 页现在承载的是 DeepSeek Harness，不再是内置对话：
 
-### 配置 Skill / MCP
+1. 安装 dsh（已装可跳过）：`npm install -g @deepseek-ai/dsh`
+2. 任选其一：
+   - 在终端运行 `dsh web`，复制它打印的 `http://127.0.0.1:3080/?token=…`，粘进 Chat 页点「连接」
+   - 或直接点 Chat 页的「启动 dsh web」，应用会自动拉起并抓取 token
+3. 连上后 dsh 界面直接内嵌在窗口里；登录 cookie 默认保留 30 天，下次启动直接打开
+4. dsh 重启导致 token 失效时，点「重新连接」换最新的 URL
+5. 需要时可以点「浏览器打开」退回系统浏览器
 
-1. 打开「设置」→「智能体权限」
-2. **Skills**：点「管理 Skill」打开弹窗——添加 / 移除目录、按目录折叠浏览技能卡片；Chat 会按问题自动匹配并注入相关 `SKILL.md`
-3. **MCP Servers**：点「管理 MCP」打开弹窗——表单式添加 / 编辑 stdio server（`npx` / `node` / `python`）、启停、查看工具列表
-4. AI 经 `mcp_call` 调用 MCP 工具时，仍会弹审批卡片
+> 旧版内置对话、轻量 Agent 循环、对话记忆与 Skill/MCP 注入已从 Chat 页移除。设置页的「智能体权限」入口和 `agent_settings.json` / `chat_sessions.json` 作为旧版数据保留兼容，但已不再被 Chat 消费。
 
 ---
 
@@ -297,7 +291,7 @@ aigo 的 AI 能力（聊天、SQL 生成）都需要先配模型：
                           ▼
 ┌────────────────────────────────────────────────────────┐
 │  Tauri Commands  (src-tauri/src/commands/)             │
-│  ai · agent · connection · database · history · probe   │
+│  ai · dsh · connection · database · history · probe     │
 └────────────────────────────────────────────────────────┘
             │                  │                     │
             ▼                  ▼                     ▼
@@ -309,18 +303,36 @@ aigo 的 AI 能力（聊天、SQL 生成）都需要先配模型：
             │
             ▼
 ┌────────────────────────────────────────────────────────┐
-│  Agent Layer                                           │
-│  本地工具 · 审批/信任 · Skill 注入 · stdio MCP 调用      │
+│  Chat Layer（dsh）                                     │
+│  token 校验 · 子 WebView 生命周期 · 三端内嵌实现        │
 └────────────────────────────────────────────────────────┘
 ```
 
 - **前端**：纯静态 HTML/CSS/JS，没有 Vite/Webpack 之类的构建链——改完即生效
 - **Rust 后端**：所有 Tauri commands 在 `src-tauri/src/commands/` 下分模块
 - **AI 调用层**：`ai.rs` 负责主备切换 + 健康度跟踪；`ai_metrics.rs` 内存聚合 + JSONL 异步落盘
-- **Agent 层**：`commands/agent.rs` 负责工具请求、权限评估、Skill 扫描、MCP stdio 调用和工具结果回喂
+- **Chat 层**：`commands/dsh.rs` 负责 token 校验、子 WebView 的创建 / 定位 / 显隐 / 销毁，以及三端不同的内嵌方式
 - **数据库层**：MySQL/PostgreSQL/Redis 各自的连接池 + 自动重连，探活调度器在后台周期 ping
+- **旧版模块**：`commands/agent.rs`、`commands/chat_store.rs` 仍在仓库中，但 Chat UI 已由 dsh 承载，不再调用
 
-更详细的当前架构与 Agent / Skill / MCP 运行模式见 [`aidoc/architecture.md`](aidoc/architecture.md)。
+### Chat 内嵌：三端实现差异
+
+dsh 的登录 cookie 是 `HttpOnly; SameSite=Strict`，而应用页面源是 `tauri.localhost`。用普通 iframe 嵌 `127.0.0.1:3080` 属于跨站，打包版里 cookie 会被浏览器拦截（dev 模式下两者同源，反而看不出问题）。所以 Chat 页统一用 **原生子 WebView（顶层浏览上下文）** 承载 dsh，平台差异只在“怎么把这个 WebView 摆到 Chat 页的位置”。
+
+| 平台 | 承载方式 | 定位方式 |
+|---|---|---|
+| **Windows / macOS** | `Window::add_child` 创建 Tauri 子 WebView | `set_position` / `set_size`，按前端上报的 stage 矩形（逻辑像素）摆放。创建必须放到独立线程：`add_child` 需要回主线程执行，在命令线程里直接调会死锁 |
+| **Linux（GTK）** | 同样是子 WebView，但 Tauri 会把它 pack 进窗口默认的 `GtkBox` | GTK 下 `set_position` 不生效，且两个 WebView 都 expand 会各占半窗。实现上把 dsh 的 GTK widget 从 vbox 摘下，挂到覆盖整窗的 `GtkOverlay → GtkFixed`，用 `halign/valign + 四边 margin` 把 overlay 窗口收窄到 stage 矩形；纯客户端布局，Wayland / X11 行为一致 |
+
+共同部分：
+
+- `chat.html` 只负责状态与矩形上报；切到其他 tab 调 `dsh_hide`，窗口缩放时重报矩形
+- 认证：`token → cookie`，cookie 默认 30 天；`dsh_session.json` 只记录“曾成功登录”，用于重启后免 token 直接打开
+- 「重新连接」会销毁子 WebView 并清掉内存里的 token URL，避免继续使用旧 token
+- dsh 未运行时可以一键拉起：Windows 走 `cmd /C`，Unix 走交互式 bash（继承 `~/.bashrc` 的 PATH），并从 stdout 解析 `dsh web: http://…`
+- 子 WebView API 依赖 Tauri 的 `unstable` feature，`Cargo.toml` 中已开启
+
+更详细的当前架构见 [`aidoc/architecture.md`](aidoc/architecture.md)。
 
 ---
 
@@ -383,8 +395,9 @@ aigo 不会污染应用安装目录，按 XDG Base Directory 规范把"书签"�
 | `db_connections.json` | 已保存的数据库连接 |
 | `llm_profiles.json` | AI 模型 profile + 主备链配置 |
 | `llm_metrics.jsonl` | AI 调用指标日志（JSONL 流式） |
-| `chat_sessions.json` | 聊天对话历史（多轮上下文 / 归档状态） |
-| `agent_settings.json` | Chat Agent 审批策略、可信目录、Skill 目录、MCP server、永久信任 |
+| `dsh_session.json` | 曾成功连接 dsh 的标记（重启后免 token 直接打开） |
+| `chat_sessions.json` | 旧版内置聊天记录（保留兼容；Chat 已由 dsh 承载，不再新增） |
+| `agent_settings.json` | 旧版 Agent 审批 / 可信目录 / Skill / MCP 配置（保留兼容） |
 | `fields_*.json` | 各表字段说明配置 |
 | `redis_virtual_dbs.json` | Redis 虚拟库定义 |
 | `api_test_data.json` | 接口测试用例缓存 |
@@ -423,7 +436,7 @@ aigo 不会污染应用安装目录，按 XDG Base Directory 规范把"书签"�
 
 ## 开发者文档
 
-- [`aidoc/architecture.md`](aidoc/architecture.md) — 当前软件架构、Chat Agent、主题防闪烁、Skill、MCP 运行模式
+- [`aidoc/architecture.md`](aidoc/architecture.md) — 当前软件架构、Chat（dsh）内嵌、主题防闪烁
 - [`src-tauri/src/README.md`](src-tauri/src/README.md) — Rust 模块详细说明
 
 ---
