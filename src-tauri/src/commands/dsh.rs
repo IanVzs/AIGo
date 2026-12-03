@@ -244,6 +244,36 @@ pub async fn dsh_show(
     }
 }
 
+/// Windows/macOS：创建 dsh 子 WebView（顶层浏览上下文）。
+/// 必须在非主线程调用：`add_child` 内部需要回到主线程完成创建，
+/// 在主线程调用会死锁。
+#[cfg(not(target_os = "linux"))]
+fn spawn_dsh_webview(
+    handle: &AppHandle,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) {
+    let Ok(parsed) = url.parse::<tauri::Url>() else {
+        eprintln!("[dsh] 无效地址: {url}");
+        return;
+    };
+    let Some(window) = handle.get_window("main") else {
+        eprintln!("[dsh] 主窗口不可用");
+        return;
+    };
+    let builder = WebviewBuilder::new(DSH_WEBVIEW_LABEL, WebviewUrl::External(parsed));
+    if let Err(e) = window.add_child(
+        builder,
+        LogicalPosition::new(x, y),
+        LogicalSize::new(width, height),
+    ) {
+        eprintln!("[dsh] 创建子 WebView 失败: {e}");
+    }
+}
+
 /// Linux/GTK 内嵌：把 dsh 子 WebView 的 GTK widget 从主窗口默认 vbox 里
 /// 摘出来，放进覆盖整窗的 GtkOverlay 中的 GtkFixed 绝对定位容器。
 ///
