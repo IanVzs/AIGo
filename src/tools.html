@@ -376,6 +376,7 @@
     <script src="js/tools-registry.js"></script>
     <script src="js/tools/timestamp-tool.js"></script>
     <script src="js/tools/json-formatter-tool.js"></script>
+<script src="js/tools/text-diff-tool.js"></script>
     <script src="js/tools/uuid-generator-tool.js"></script>
     <script src="js/tools/password-generator-tool.js"></script>
     <script src="js/tools/md5-tool.js"></script>
@@ -493,7 +494,7 @@
         };
       })();
 
-      var FILL_TOOLS = { 'api-test': true, 'json-formatter': true };
+      var FILL_TOOLS = { 'api-test': true, 'json-formatter': true, 'text-diff': true };
 
       function openTool(toolId) {
         const tool = ToolsRegistry.getTool(toolId);
