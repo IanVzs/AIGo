@@ -263,14 +263,16 @@ function sqlLiteralForValue(val) {
 }
 
 /** WHERE 仅使用主键列（与当前行中的旧值） */
-function buildPrimaryKeyWhereClause(oldRow, primaryKeyColumns) {
+function buildPrimaryKeyWhereClause(oldRow, primaryKeyColumns, dbType) {
+  const isPg = dbType === 'postgres' || dbType === 'postgresql';
+  const q = isPg ? quotePgIdent : quoteIdent;
   const parts = [];
   primaryKeyColumns.forEach(function(k) {
     const v = oldRow[k];
     if (v === null || v === undefined) {
-      parts.push(quoteIdent(k) + ' IS NULL');
+      parts.push(q(k) + ' IS NULL');
     } else {
-      parts.push(quoteIdent(k) + ' = ' + sqlLiteralForValue(v));
+      parts.push(q(k) + ' = ' + sqlLiteralForValue(v));
     }
   });
   return parts.join(' AND ');
@@ -282,7 +284,9 @@ function cellValueToEditString(val) {
   return String(val);
 }
 
-function buildUpdateSql(tableName, colName, newValueText, oldRow, primaryKeyColumns) {
+function buildUpdateSql(tableName, colName, newValueText, oldRow, primaryKeyColumns, dbType) {
+  const isPg = dbType === 'postgres' || dbType === 'postgresql';
+  const q = isPg ? quotePgIdent : quoteIdent;
   const oldVal = oldRow[colName];
   let newValParsed;
   const trimmed = newValueText === undefined ? '' : String(newValueText);
@@ -299,9 +303,11 @@ function buildUpdateSql(tableName, colName, newValueText, oldRow, primaryKeyColu
   } else {
     newValParsed = trimmed;
   }
-  const setPart = quoteIdent(colName) + ' = ' + sqlLiteralForValue(newValParsed);
-  const wherePart = buildPrimaryKeyWhereClause(oldRow, primaryKeyColumns);
-  return 'UPDATE ' + quoteIdent(tableName) + ' SET ' + setPart + ' WHERE ' + wherePart + ' LIMIT 1';
+  const setPart = q(colName) + ' = ' + sqlLiteralForValue(newValParsed);
+  const wherePart = buildPrimaryKeyWhereClause(oldRow, primaryKeyColumns, dbType);
+  let sql = 'UPDATE ' + q(tableName) + ' SET ' + setPart + ' WHERE ' + wherePart;
+  if (!isPg) sql += ' LIMIT 1';
+  return sql;
 }
 
 function rowHasAllPrimaryKeys(row, pkCols) {
@@ -316,9 +322,9 @@ function canEditDataCell(ctx) {
   const tab = tabs.find(function(t) { return t.id === ctx.tabId; });
   if (!tab || tab.type !== 'data' || !tab.tableName) return false;
   const conn = getConnectionById(tab.connectionId);
-  // 行内编辑目前只支持 MySQL：quoteIdent 用反引号，PG 标识符要用双引号，
+  // 行内编辑支持 MySQL 与 PostgreSQL：PG 标识符用双引号，MySQL 用反引号。
   // Redis 不是 SQL 模型。其它类型走只读路径，用户可通过 SQL 编辑器手写 UPDATE。
-  if (!conn || conn.db_type !== 'mysql') return false;
+  if (!conn || (conn.db_type !== 'mysql' && conn.db_type !== 'postgres' && conn.db_type !== 'postgresql')) return false;
   const pkCols = tab.primaryKeyColumns;
   if (!pkCols || pkCols.length === 0) return false;
   return rowHasAllPrimaryKeys(ctx.row, pkCols);
@@ -4678,15 +4684,14 @@ function showDataDetail(colName, value, ctx) {
   const hintEl = document.getElementById('dataDetailReadonlyHint');
   if (hintEl) {
     const conn = tab ? getConnectionById(tab.connectionId) : null;
-    const isMysqlTab =
+    const isSqlTab =
       !readOnlyForced &&
       tab &&
       conn &&
-      conn.db_type === 'mysql' &&
+      (conn.db_type === 'mysql' || conn.db_type === 'postgres' || conn.db_type === 'postgresql') &&
       tab.type === 'data' &&
-      conn &&
       conn.db_type !== 'redis';
-    if (isMysqlTab && !editable) {
+    if (isSqlTab && !editable) {
       const pkCols = tab.primaryKeyColumns;
       if (!pkCols || pkCols.length === 0) {
         hintEl.textContent = '该表未检测到主键，无法在线更新。';
@@ -4721,7 +4726,8 @@ function showDataDetail(colName, value, ctx) {
           dataDetailContext.colName,
           cur,
           dataDetailContext.oldRow,
-          dataDetailContext.primaryKeyColumns
+          dataDetailContext.primaryKeyColumns,
+          (getConnectionById(dataDetailContext.connectionId) || {}).db_type
         );
       } catch (e) {
         sqlTa.value = '-- 生成 SQL 失败: ' + e;
