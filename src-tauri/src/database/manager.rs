@@ -251,6 +251,10 @@ impl ConnectionManager {
         if let Some(db) = db_name {
             config.dbname(db);
         }
+        // 显式 honoring URL 中的 sslmode=disable，避免 SSLRequest 阶段卡死
+        if url.to_lowercase().contains("sslmode=disable") {
+            config.ssl_mode(postgres::config::SslMode::Disable);
+        }
         config.connect_timeout(PG_CONNECT_TIMEOUT);
         config.keepalives(true);
         config.keepalives_idle(PG_KEEPALIVE_IDLE);
@@ -296,6 +300,32 @@ impl ConnectionManager {
     }
 
     /// 拿 PG 连接，附带"是否经历过一次自动重连"的标志。
+
+    /// 直接用 postgres::Client::connect 一次，拿到真实错误（r2d2 会吞成 timeout）。
+    fn pg_direct_connect_error(connection_id: &str, db_name: &str) -> Option<String> {
+        let conn_info = Self::get_connection(connection_id).ok()?;
+        let mut config = Self::build_pg_config(&conn_info.url, Some(db_name)).ok()?;
+        if conn_info.url.to_lowercase().contains("sslmode=disable") {
+            config.ssl_mode(postgres::config::SslMode::Disable);
+        }
+        let tls = Self::build_pg_tls().ok()?;
+        match config.connect(tls) {
+            Ok(_) => None,
+            Err(e) => {
+                if let Some(db) = e.as_db_error() {
+                    let mut msg = format!("PG 直连失败: {} (SQLSTATE {}): {}", db.severity(), db.code().code(), db.message());
+                    if let Some(d) = db.detail() { msg.push_str(&format!(" | detail: {}", d)); }
+                    if let Some(h) = db.hint() { msg.push_str(&format!(" | hint: {}", h)); }
+                    Some(msg)
+                } else {
+                    Some(format!("PG 直连失败: {}", e))
+                }
+            }
+        }
+    }
+
+
+
     pub fn acquire_pg_conn(
         connection_id: &str,
         db_name: &str,
@@ -321,7 +351,8 @@ impl ConnectionManager {
                     }
                 },
                 Err(err) => {
-                    last_error = Some(format!("获取 PG 连接失败: {}", err));
+                    let real_err = Self::pg_direct_connect_error(connection_id, db_name);
+                    last_error = Some(real_err.unwrap_or_else(|| format!("获取 PG 连接失败: {}", err)));
                     Self::drop_pg_pool(connection_id, db_name);
                     if attempt == 0 {
                         continue;
