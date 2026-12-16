@@ -965,6 +965,17 @@
         </div>
         <div class="setting-item">
           <div>
+            <div class="setting-label">测试产物路径</div>
+            <div class="setting-description">模型测试台生成的图片/视频/音频/向量落盘位置；留空则使用数据目录下的 llm_test_artifacts</div>
+          </div>
+          <div class="setting-path">
+            <input type="text" id="artifact-dir-input" class="setting-path-input" placeholder="使用默认目录">
+            <button class="setting-path-btn" onclick="selectArtifactDirectory()">选择目录</button>
+            <button class="setting-path-btn" onclick="resetArtifactDirectory()" style="background:var(--bg-tertiary);color:var(--text-secondary);border:1px solid var(--border-color)">默认</button>
+          </div>
+        </div>
+        <div class="setting-item">
+          <div>
             <div class="setting-label">存储统计</div>
             <div class="setting-description">当前目录下的配置文件统计</div>
           </div>

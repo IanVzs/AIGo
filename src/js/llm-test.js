@@ -1,0 +1,1170 @@
+/**
+ * 大模型测试台
+ * 依赖 Tauri invoke；流式通过 window.__TAURI__.core.Channel。
+ * 供应商 / 协议配置由后端命令管理，API Key 只在后端留存。
+ */
+(function (global) {
+  'use strict';
+
+  var T = global.__TAURI__ || (global.parent && global.parent.__TAURI__);
+  if (!T) { console.error('[llm-test] Tauri API 不可用'); return; }
+  var invoke = T.core.invoke;
+  var Channel = T.core.Channel;
+  var convertFileSrc = T.core.convertFileSrc || function (p) { return p; };
+  function fileUrl(p) { return convertFileSrc(p); }
+
+  var TYPES = [
+    { id: 'text', label: '文本' },
+    { id: 'image', label: '图片' },
+    { id: 'video', label: '视频' },
+    { id: 'audio', label: '音频' },
+    { id: 'embedding', label: 'Embedding' }
+  ];
+
+  var state = {
+    providers: [],
+    protocols: [],
+    providerId: null,
+    model: null,
+    type: 'text',
+    protocolId: 'chat_completions',
+    streaming: true,
+    chunks: [],
+    videoRounds: [],
+    videoTaskKey: null
+  };
+
+  // ---------- 工具 ----------
+  function $(id) { return document.getElementById(id); }
+  function el(tag, attrs) {
+    var n = document.createElement(tag);
+    var kids = Array.prototype.slice.call(arguments, 2);
+    attrs = attrs || {};
+    Object.keys(attrs).forEach(function (k) {
+      var v = attrs[k];
+      if (v == null || v === false) return;
+      if (k === 'class') n.className = v;
+      else if (k === 'text') n.textContent = v;
+      else if (k === 'html') n.innerHTML = v;
+      else if (k.indexOf('on') === 0 && typeof v === 'function') n.addEventListener(k.slice(2).toLowerCase(), v);
+      else n.setAttribute(k, v);
+    });
+    kids.forEach(function add(c) {
+      if (c == null || c === false) return;
+      if (Array.isArray(c)) return c.forEach(add);
+      n.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
+    });
+    return n;
+  }
+  function clear(n) { while (n && n.firstChild) n.removeChild(n.firstChild); }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function toast(msg, kind) {
+    kind = kind || 'info';
+    var stack = $('toast-stack');
+    var t = el('div', { class: 'toast ' + kind, text: msg });
+    stack.appendChild(t);
+    setTimeout(function () {
+      t.style.transition = 'opacity .2s, transform .2s';
+      t.style.opacity = '0'; t.style.transform = 'translateX(14px)';
+      setTimeout(function () { if (t.parentNode) t.parentNode.removeChild(t); }, 220);
+    }, 2800);
+  }
+  function provider() { return state.providers.find(function (p) { return p.id === state.providerId; }); }
+  function protocol() { return state.protocols.find(function (p) { return p.id === state.protocolId; }); }
+  function activeModel() { return state.model; }
+
+  function openModal(builder) {
+    var root = $('modal-root');
+    clear(root);
+    var backdrop = el('div', { class: 'modal-backdrop' });
+    var modal = el('div', { class: 'modal' });
+    backdrop.appendChild(modal);
+    backdrop.addEventListener('click', function (e) { if (e.target === backdrop) clear(root); });
+    root.appendChild(backdrop);
+    builder(modal, function close() { clear(root); });
+  }
+
+  // ---------- 供应商 ----------
+  function renderProviders() {
+    var list = $('prov-list');
+    clear(list);
+    $('prov-count').textContent = state.providers.length;
+    if (!state.providers.length) {
+      list.appendChild(el('div', { class: 'empty', text: '还没有供应商，点右上角新增' }));
+      return;
+    }
+    state.providers.forEach(function (p) {
+      var proto = state.protocols.find(function (x) { return x.id === p.protocol; });
+      var card = el('div', { class: 'prov' + (p.id === state.providerId ? ' active' : ''), onclick: function () { selectProvider(p.id); } },
+        el('div', { class: 'row', style: { justifyContent: 'space-between', alignItems: 'flex-start' } },
+          el('div', { class: 'row', style: { gap: '6px', minWidth: '0', flexWrap: 'wrap' } },
+            el('span', { class: 'name', text: p.name }),
+            el('span', { class: 'badge', text: proto ? proto.name.split(' ')[0] : p.protocol })
+          ),
+          el('div', { class: 'prov-actions' },
+            el('button', {
+              class: 'btn sm', title: '编辑供应商', text: '编辑',
+              onclick: function (e) { e.stopPropagation(); openProviderEditor(p); }
+            }),
+            el('button', {
+              class: 'btn sm danger', title: '删除供应商', text: '删除',
+              onclick: function (e) { e.stopPropagation(); confirmRemoveProvider(p); }
+            })
+          )
+        ),
+        el('div', { class: 'meta', text: p.base_url }),
+        el('div', { class: 'meta', text: p.api_key_masked })
+      );
+      list.appendChild(card);
+    });
+  }
+
+  function confirmRemoveProvider(p) {
+    if (!window.confirm('确定删除供应商「' + p.name + '」？\n已拉取的模型缓存也会一并删除，此操作不可恢复。')) return;
+    invoke('llm_test_remove_provider', { id: p.id }).then(function () {
+      toast('已删除', 'ok');
+      if (state.providerId === p.id) { state.providerId = null; state.model = null; }
+      loadProviders();
+    }).catch(function (e) { toast('删除失败: ' + (e.message || e), 'err'); });
+  }
+
+  function selectProvider(id) {
+    state.providerId = id;
+    state.model = null;
+    var p = provider();
+    if (p) state.protocolId = p.protocol || 'chat_completions';
+    renderProviders();
+    renderModels();
+    renderProtocolTabs();
+    renderForm();
+    $('cur-model').textContent = '未选择模型';
+  }
+
+  function openProviderEditor(existing) {
+    openModal(function (modal, close) {
+      var isEdit = !!existing;
+      var f = {
+        name: el('input', { type: 'text', placeholder: '例：DeepSeek' }),
+        base: el('input', { type: 'text', placeholder: 'https://api.deepseek.com/v1' }),
+        key: el('input', { type: 'password', placeholder: isEdit ? '留空则保留原 Key' : 'sk-...' }),
+        note: el('textarea', { placeholder: '可选备注' })
+      };
+      if (existing) {
+        f.name.value = existing.name || '';
+        f.base.value = existing.base_url || '';
+        f.note.value = existing.note || '';
+      }
+      function save() {
+        var name = f.name.value.trim(), base = f.base.value.trim(), key = f.key.value;
+        if (!name || !base) return toast('名称与 Base URL 不能为空', 'err');
+        if (!isEdit && !key) return toast('新增供应商必须填写 API Key', 'err');
+        var p = {
+          id: existing ? existing.id : '',
+          name: name, base_url: base, api_key: key, note: f.note.value.trim(),
+          protocol: existing ? (existing.protocol || 'chat_completions') : 'chat_completions',
+          models: existing ? existing.models : []
+        };
+        var cmd = isEdit ? 'llm_test_update_provider' : 'llm_test_add_provider';
+        var args = isEdit ? { id: existing.id, provider: p } : { provider: p };
+        var btn = modal.querySelector('.save-btn');
+        btn.disabled = true;
+        invoke(cmd, args).then(function () {
+          toast(isEdit ? '已保存' : '已新增', 'ok');
+          close();
+          loadProviders();
+        }).catch(function (e) { toast('保存失败: ' + (e.message || e), 'err'); btn.disabled = false; });
+      }
+      modal.appendChild(el('h3', { text: isEdit ? '编辑供应商' : '新增供应商' }));
+      modal.appendChild(el('p', { class: 'sub', text: 'API Key 仅存后端，前端只显示脱敏值' }));
+      modal.appendChild(el('label', { class: 'lbl', text: '供应商名称' })); modal.appendChild(f.name);
+      modal.appendChild(el('label', { class: 'lbl', text: 'Base URL' })); modal.appendChild(f.base);
+      modal.appendChild(el('div', { class: 'hint', text: 'OpenAI 兼容类一般填到 /v1；Gemini 填到 /v1beta。协议在测试区按模型类型选择。' }));
+      modal.appendChild(el('label', { class: 'lbl', text: 'API Key' })); modal.appendChild(f.key);
+      if (isEdit && existing.api_key_masked) {
+        modal.appendChild(el('div', { class: 'hint', text: '当前 Key：' + existing.api_key_masked + '（输入新 Key 即替换，留空保留原值）' }));
+      }
+      modal.appendChild(el('label', { class: 'lbl', text: '备注' })); modal.appendChild(f.note);
+      modal.appendChild(el('div', { class: 'footer' },
+        el('button', { class: 'btn', onclick: close, text: '取消' }),
+        el('button', { class: 'btn primary save-btn', onclick: save, text: isEdit ? '保存' : '创建' })
+      ));
+      setTimeout(function () { f.name.focus(); }, 0);
+    });
+  }
+
+  function loadProviders() {
+    return invoke('llm_test_list_providers').then(function (list) {
+      state.providers = list;
+      if (state.providerId && !list.find(function (p) { return p.id === state.providerId; })) {
+        state.providerId = null; state.model = null;
+      }
+      if (!state.providerId && list.length) state.providerId = list[0].id;
+      var p = provider();
+      if (p) state.protocolId = p.protocol || 'chat_completions';
+      renderProviders();
+      renderModels();
+      renderProtocolTabs();
+      renderForm();
+    }).catch(function (e) { toast('加载供应商失败: ' + (e.message || e), 'err'); });
+  }
+
+  // ---------- 模型 ----------
+  function renderModels() {
+    var list = $('model-list');
+    clear(list);
+    var p = provider();
+    $('model-provider').textContent = p ? '· ' + p.name : '';
+    $('fetch-status').textContent = p && p.models && p.models.length ? ('共 ' + p.models.length + ' 个 · 缓存于本地') : '';
+    if (!p) { list.appendChild(el('div', { class: 'empty', text: '请先选择供应商' })); return; }
+    if (!p.models || !p.models.length) { list.appendChild(el('div', { class: 'empty', text: '点上方按钮拉取模型列表' })); return; }
+    p.models.forEach(function (m) {
+      var typeLabel = TYPES.find(function (t) { return t.id === m.type; });
+      var card = el('div', {
+        class: 'model-row' + (state.model && state.model.id === m.id ? ' active' : ''),
+        onclick: function () { selectModel(m); }
+      },
+        el('span', { class: 'mid', text: m.id }),
+        el('span', { class: 'badge', text: typeLabel ? typeLabel.label : m.type }),
+        el('button', {
+          class: 'btn sm danger', title: '从列表移除', text: '×',
+          onclick: function (e) { e.stopPropagation(); removeModel(m); }
+        })
+      );
+      list.appendChild(card);
+    });
+  }
+
+  function persistModels() {
+    var p = provider();
+    if (!p) return Promise.resolve();
+    return invoke('llm_test_save_models', { id: p.id, models: p.models || [] }).then(function () {
+      $('fetch-status').textContent = '共 ' + (p.models ? p.models.length : 0) + ' 个 · 本地已保存';
+    }).catch(function (e) { toast('保存模型列表失败: ' + (e.message || e), 'err'); });
+  }
+
+  function addManualModel() {
+    var p = provider();
+    if (!p) return toast('请先选择供应商', 'err');
+    var input = $('manual-model-id');
+    var id = input.value.trim();
+    if (!id) return toast('请输入模型 ID', 'err');
+    p.models = p.models || [];
+    if (p.models.some(function (m) { return m.id === id; })) return toast('该模型已在列表中', 'err');
+    var type = $('manual-model-type').value || 'text';
+    p.models.push({ id: id, type: type, fetched_at: new Date().toISOString(), name: '' });
+    input.value = '';
+    renderModels();
+    persistModels().then(function () { toast('已添加模型 ' + id, 'ok'); });
+  }
+
+  function removeModel(m) {
+    var p = provider();
+    if (!p) return;
+    if (!window.confirm('从模型列表移除「' + m.id + '」？')) return;
+    p.models = (p.models || []).filter(function (x) { return x.id !== m.id; });
+    if (state.model && state.model.id === m.id) {
+      state.model = null;
+      $('cur-model').textContent = '未选择模型';
+    }
+    renderModels();
+    persistModels();
+  }
+
+  function selectModel(m) {
+    state.model = m;
+    state.type = m.type || 'text';
+    state.chunks = [];
+    state.videoRounds = [];
+    $('cur-model').textContent = m.id;
+    renderModels();
+    renderTypeTabs();
+    renderProtocolTabs();
+    renderForm();
+    $('result-area').textContent = '等待发送测试…';
+    clear($('result-chips'));
+    clear($('raw-box'));
+    $('video-card').style.display = state.type === 'video' ? '' : 'none';
+    $('chunks-details').style.display = 'none';
+    updateTypeVisibility();
+  }
+
+  // 协议切换与流式只对文本类型有意义，其它类型隐藏
+  function updateTypeVisibility() {
+    var isText = state.type === 'text';
+    $('proto-row').style.display = isText ? '' : 'none';
+    $('stream-label').style.display = isText ? '' : 'none';
+    $('chk-stream').disabled = !isText;
+    $('stream-hint').textContent = isText
+      ? '协议切换与流式仅对文本模型生效；流式逐字输出并保留每个 chunk 原文'
+      : '图片/视频/音频/Embedding 按各自接口直接测试，无需选择协议';
+  }
+
+  function fetchModels() {
+    var p = provider();
+    if (!p) return toast('请先选择供应商', 'err');
+    var btn = $('btn-fetch-models');
+    btn.disabled = true;
+    $('fetch-status').innerHTML = '<span class="spinner"></span>拉取中…';
+    invoke('llm_test_fetch_models', { providerId: p.id, protocolId: state.protocolId })
+      .then(function (r) {
+        if (!r.ok) {
+          $('fetch-status').textContent = '拉取失败: ' + (r.error || '未知错误');
+          clear($('raw-box')); $('raw-box').textContent = r.raw || '';
+          return toast('拉取失败，详见原始返回', 'err');
+        }
+        // 合并：保留已存在模型的类型（可能是手动改过的）以及 API 未返回的手动模型
+        var oldMap = {};
+        (p.models || []).forEach(function (m) { oldMap[m.id] = m; });
+        var seen = {};
+        var merged = r.models.map(function (m) {
+          seen[m.id] = true;
+          var old = oldMap[m.id];
+          return old ? { id: m.id, type: old.type || m.type, fetched_at: m.fetched_at, name: m.name || old.name || '' } : m;
+        });
+        (p.models || []).forEach(function (m) {
+          if (!seen[m.id]) merged.push(m);
+        });
+        return invoke('llm_test_save_models', { id: p.id, models: merged }).then(function () {
+          p.models = merged;
+          toast('已拉取 ' + r.models.length + ' 个模型' + (merged.length > r.models.length ? '，并保留 ' + (merged.length - r.models.length) + ' 个已有/手动模型' : ''), 'ok');
+          renderModels();
+          $('fetch-status').textContent = '共 ' + merged.length + ' 个 · 刚刚拉取';
+        });
+      })
+      .catch(function (e) { $('fetch-status').textContent = '出错: ' + (e.message || e); toast('拉取出错', 'err'); })
+      .finally(function () { btn.disabled = false; });
+  }
+
+  // ---------- 协议 ----------
+  function protocolListForType(type) {
+    var own = state.protocols.filter(function (p) { return (p.category || 'text') === type; });
+    var compat = state.protocols.filter(function (p) {
+      return (p.category || 'text') !== type && !!(p.endpoints && p.endpoints[type]);
+    });
+    var list = own.concat(compat);
+    return list.length ? list : state.protocols.slice();
+  }
+
+  function ensureProtocolForType() {
+    var list = protocolListForType(state.type);
+    if (!list.some(function (p) { return p.id === state.protocolId; })) {
+      state.protocolId = list.length ? list[0].id : state.protocolId;
+    }
+  }
+
+  function renderProtocolTabs() {
+    var box = $('proto-tabs');
+    clear(box);
+    ensureProtocolForType();
+    protocolListForType(state.type).forEach(function (p) {
+      box.appendChild(el('button', {
+        class: 'btn sm' + (p.id === state.protocolId ? ' on' : ''),
+        title: p.name + (p.builtin ? '' : '（自定义）'),
+        onclick: function () {
+          state.protocolId = p.id; renderProtocolTabs(); regenerateBody();
+        }
+      }, p.name));
+    });
+  }
+
+  // ---------- 类型 ----------
+  function renderTypeTabs() {
+    var box = $('type-tabs');
+    clear(box);
+    TYPES.forEach(function (t) {
+      box.appendChild(el('button', {
+        class: 'btn sm' + (t.id === state.type ? ' on' : ''),
+        onclick: function () {
+          state.type = t.id;
+          if (state.model) {
+            state.model.type = t.id;
+            persistModels().then(renderModels);
+          }
+          renderTypeTabs(); renderForm(); renderProtocolTabs();
+          $('video-card').style.display = t.id === 'video' ? '' : 'none';
+          updateTypeVisibility();
+        }
+      }, t.label));
+    });
+  }
+
+  // ---------- 表单 & 请求体 ----------
+  var FORM_DEFS = {
+    text: [
+      { key: 'system', label: 'System 提示词（可选）', type: 'textarea', rows: 2, value: '' },
+      { key: 'prompt', label: 'Prompt', type: 'textarea', rows: 4, value: '用一句话解释什么是 Tauri' },
+      { key: 'temperature', label: 'Temperature', type: 'text', value: '0.3' },
+      { key: 'max_tokens', label: 'Max tokens', type: 'text', value: '1024' }
+    ],
+    image: [
+      { key: 'prompt', label: 'Prompt', type: 'textarea', rows: 3, value: '一只戴宇航头盔的猫，赛博朋克风格' },
+      { key: 'size', label: '尺寸', type: 'text', value: '1024x1024' },
+      { key: 'n', label: '数量', type: 'text', value: '1' }
+    ],
+    video: [
+      { key: 'prompt', label: 'Prompt', type: 'textarea', rows: 3, value: '镜头缓缓推近雨夜的城市天际线' },
+      { key: 'resolution', label: '分辨率（480P / 720P / 1080P）', type: 'text', value: '720P' },
+      { key: 'ratio', label: '宽高比（16:9 / 9:16 / adaptive …）', type: 'text', value: '16:9' },
+      { key: 'duration', label: '时长（秒，整数）', type: 'text', value: '5' },
+      { key: 'interval', label: '轮询间隔（秒）', type: 'text', value: '10' },
+      { key: 'max_rounds', label: '最大轮询次数', type: 'text', value: '60' }
+    ],
+    audio: [
+      { key: 'text', label: '文本 / 转写内容', type: 'textarea', rows: 3, value: '你好，欢迎使用语音合成。' },
+      { key: 'mode', label: '模式（tts / stt）', type: 'text', value: 'tts' },
+      { key: 'voice', label: '音色', type: 'text', value: 'alloy' }
+    ],
+    embedding: [
+      { key: 'input', label: '输入文本（多行=批量）', type: 'textarea', rows: 4, value: 'aigo 是开发者工具箱\nTauri 让应用体积更小' },
+      { key: 'compare', label: '对比文本（可选，算余弦相似度）', type: 'text', value: '' }
+    ]
+  };
+
+  var formValues = {};
+
+  function renderForm() {
+    var box = $('form-fields');
+    clear(box);
+    formValues = {};
+    var defs = FORM_DEFS[state.type] || [];
+    defs.forEach(function (d) {
+      box.appendChild(el('label', { class: 'lbl', text: d.label }));
+      var input;
+      if (d.type === 'textarea') {
+        input = el('textarea', { rows: d.rows || 3, 'data-key': d.key });
+      } else {
+        input = el('input', { type: 'text', 'data-key': d.key });
+      }
+      input.value = d.value;
+      input.addEventListener('input', function () { formValues[d.key] = input.value; regenerateBody(); });
+      formValues[d.key] = d.value;
+      box.appendChild(input);
+    });
+    regenerateBody();
+  }
+
+  function buildBodyForType() {
+    var v = formValues;
+    var protoId = state.protocolId;
+    var modelId = state.model ? state.model.id : '';
+    var obj;
+    if (state.type === 'text') {
+      if (protoId === 'messages') {
+        obj = { model: modelId, system: v.system || '', messages: [{ role: 'user', content: v.prompt || '' }], max_tokens: parseInt(v.max_tokens, 10) || 1024 };
+        delete obj.stream;
+        if ($('chk-stream').checked) obj.stream = true;
+      } else if (protoId === 'responses') {
+        obj = { model: modelId, instructions: v.system || '', input: v.prompt || '' };
+        if ($('chk-stream').checked) obj.stream = true;
+      } else if (protoId === 'generate_content') {
+        var parts = [];
+        if (v.system) parts.push({ text: v.system });
+        parts.push({ text: v.prompt || '' });
+        obj = { contents: [{ role: 'user', parts: parts }] };
+      } else {
+        obj = {
+          model: modelId,
+          messages: [
+            v.system ? { role: 'system', content: v.system } : null,
+            { role: 'user', content: v.prompt || '' }
+          ].filter(Boolean),
+          temperature: parseFloat(v.temperature) || 0,
+          max_tokens: parseInt(v.max_tokens, 10) || 1024,
+          stream: $('chk-stream').checked
+        };
+        if (!$('chk-stream').checked) delete obj.stream;
+      }
+    } else if (state.type === 'image') {
+      obj = { model: modelId, prompt: v.prompt || '', n: parseInt(v.n, 10) || 1, size: v.size || '1024x1024' };
+    } else if (state.type === 'video') {
+      var dur = parseInt(v.duration, 10);
+      if (isNaN(dur)) dur = 5;
+      if (protoId === 'wan_video') {
+        obj = {
+          model: modelId,
+          input: { prompt: v.prompt || '' },
+          parameters: {
+            resolution: v.resolution || '720P',
+            ratio: v.ratio || 'adaptive',
+            duration: dur,
+            audio: true
+          }
+        };
+      } else if (protoId === 'tokenpony_video') {
+        obj = {
+          model: modelId,
+          prompt: v.prompt || '',
+          resolution: v.resolution || '720P',
+          ratio: v.ratio || '16:9',
+          duration: dur
+        };
+      } else {
+        obj = { model: modelId, prompt: v.prompt || '', duration: v.duration || '5', resolution: v.resolution || '720P' };
+      }
+    } else if (state.type === 'audio') {
+      obj = { model: modelId, input: v.text || '', voice: v.voice || 'alloy', response_format: 'mp3' };
+    } else if (state.type === 'embedding') {
+      var lines = (v.input || '').split('\n').filter(function (s) { return s.trim(); });
+      obj = { model: modelId, input: lines.length === 1 ? lines[0] : lines };
+    } else {
+      obj = { model: modelId, prompt: '' };
+    }
+    return obj;
+  }
+
+  function regenerateBody() {
+    $('req-body').value = JSON.stringify(buildBodyForType(), null, 2);
+    updateRequestPreview();
+  }
+
+  var previewTimer = null;
+  function updateRequestPreview() {
+    var box = $('req-preview');
+    if (!box) return;
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(function () {
+      var p = provider();
+      if (!p) { box.textContent = '请先选择供应商'; return; }
+      var body;
+      try { body = currentBody(); } catch (e) { body = '{}'; }
+      invoke('llm_test_preview_request', {
+        args: {
+          providerId: p.id,
+          protocolId: state.protocolId,
+          modelId: state.model ? state.model.id : '',
+          kind: state.type,
+          body: body,
+          endpointPath: $('req-path') ? $('req-path').value.trim() : '',
+          parseOverrides: null
+        }
+      }).then(function (r) {
+        var lines = [r.method + ' ' + r.url];
+        (r.headers || []).forEach(function (h) { lines.push(h[0] + ': ' + h[1]); });
+        lines.push('单次请求超时：10 秒');
+        box.textContent = lines.join('\n');
+      }).catch(function (e) {
+        box.textContent = '请求预览失败：' + (e.message || e);
+      });
+    }, 120);
+  }
+
+  // ---------- 发送 ----------
+  function currentBody() {
+    var raw = $('req-body').value.trim();
+    if (!raw) return '{}';
+    try { JSON.parse(raw); return raw; } catch (e) { throw new Error('原始请求体不是合法 JSON: ' + e.message); }
+  }
+
+  function buildArgs() {
+    var body;
+    try { body = currentBody(); } catch (e) { toast(e.message, 'err'); return null; }
+    return {
+      providerId: state.providerId,
+      protocolId: state.protocolId,
+      modelId: state.model ? state.model.id : '',
+      kind: state.type,
+      body: body,
+      endpointPath: $('req-path').value.trim(),
+      parseOverrides: null
+    };
+  }
+
+  function send() {
+    if (!provider()) return toast('请先选择供应商', 'err');
+    if (!activeModel()) return toast('请先选择模型', 'err');
+    if (state.type === 'text' && $('chk-stream').checked) return sendStream();
+    if (state.type === 'video') return sendVideo();
+    return sendOnce();
+  }
+
+  function renderResult(r) {
+    var area = $('result-area');
+    clear(area);
+    $('result-status').textContent = r.ok ? '完成' : '失败';
+    $('result-status').style.color = r.ok ? 'var(--text-muted)' : 'var(--error-color, #ef4444)';
+    var text = r.text || (r.ok ? '(无正文)' : '');
+    if (r.text) {
+      if (state.type === 'embedding') {
+        area.appendChild(el('div', { class: 'mono', style: { fontSize: '11.5px', lineHeight: '1.6', whiteSpace: 'pre-wrap' }, text: text }));
+      } else {
+        var pre = el('div', { style: { whiteSpace: 'pre-wrap', lineHeight: '1.7', fontSize: '13px' }, text: text });
+        area.appendChild(pre);
+      }
+    }
+    if (r.files && r.files.length) {
+      r.files.forEach(function (f) {
+        if (f.kind === 'images') {
+          area.appendChild(el('img', { class: 'result-img', src: fileUrl(f.path) }));
+        }
+        area.appendChild(el('div', { class: 'hint', style: { marginTop: '4px' }, text: '已落盘: ' + f.path }));
+      });
+    }
+    if (r.reasoning) {
+      area.appendChild(el('details', {},
+        el('summary', { text: '推理过程' }),
+        el('div', { class: 'result-box', style: { marginTop: '6px' }, text: r.reasoning })
+      ));
+    }
+    if (r.parseMismatch) {
+      area.appendChild(el('div', { class: 'hint', style: { color: 'var(--error-color, #ef4444)', marginTop: '8px' }, text: '⚠ ' + (r.error || '协议解析不到正文，已展示原始返回') }));
+    }
+    var chips = $('result-chips');
+    clear(chips);
+    if (r.latencyMs) chips.appendChild(el('span', { class: 'chip', text: '耗时 ' + (r.latencyMs / 1000).toFixed(2) + 's' }));
+    if (r.usage && r.usage.inputTokens != null) chips.appendChild(el('span', { class: 'chip', text: '输入 ' + r.usage.inputTokens + ' tok' }));
+    if (r.usage && r.usage.outputTokens != null) chips.appendChild(el('span', { class: 'chip', text: '输出 ' + r.usage.outputTokens + ' tok' }));
+    chips.appendChild(el('button', {
+      class: 'chip', text: '复制结果',
+      onclick: function () { copy(text); }
+    }));
+    $('raw-box').textContent = r.raw || '';
+    if (r.chunks && r.chunks.length) renderChunks(r.chunks);
+  }
+
+  function renderChunks(chunks) {
+    state.chunks = chunks;
+    var d = $('chunks-details');
+    d.style.display = '';
+    $('chunks-summary').textContent = '原始分块数据 · ' + chunks.length + ' 个 chunk（展开查看每块原文）';
+    $('chunks-box').textContent = chunks.map(function (c, i) { return '[' + (i + 1) + '] ' + c; }).join('\n');
+  }
+
+  // ---------- 请求日志（测试工具的可观测性） ----------
+  var logLines = [];
+  var logStarted = null;
+  var logTimer = null;
+  var logWarned = false;
+
+  function stamp() {
+    var d = new Date();
+    return [d.getHours(), d.getMinutes(), d.getSeconds()].map(function (n) { return String(n).padStart(2, '0'); }).join(':')
+      + '.' + String(d.getMilliseconds()).padStart(3, '0');
+  }
+
+  function reqLog(msg, level) {
+    var line = '[' + stamp() + '] ' + (level ? '[' + level + '] ' : '') + msg;
+    logLines.push(line);
+    if (logLines.length > 200) logLines.shift();
+    var box = $('req-log');
+    if (box) { box.textContent = logLines.join('\n'); box.scrollTop = box.scrollHeight; }
+    // 同步写入后端统一日志 app.log
+    invoke('llm_test_log_frontend', { message: line }).catch(function () {});
+  }
+
+  function beginRequest(label, noWatch) {
+    logStarted = Date.now();
+    logWarned = false;
+    reqLog('=== ' + label + ' ===');
+    var preview = ($('req-preview').textContent || '').split('\n')[0];
+    if (preview.indexOf(' ') > 0) reqLog(preview);
+    clearInterval(logTimer);
+    logTimer = setInterval(function () {
+      var ms = Date.now() - logStarted;
+      $('req-elapsed').textContent = '已用 ' + (ms / 1000).toFixed(1) + 's';
+      if (!noWatch && ms >= 10000 && !logWarned) {
+        logWarned = true;
+        reqLog('已超过 10 秒仍未返回：后端单次请求超时设为 10 秒（需重启后端生效），若仍无响应请检查网络/接口地址', 'WARN');
+        $('btn-send').disabled = false;
+      }
+    }, 200);
+  }
+
+  function endRequest() {
+    clearInterval(logTimer);
+    logTimer = null;
+    if (logStarted != null) $('req-elapsed').textContent = '本次 ' + ((Date.now() - logStarted) / 1000).toFixed(2) + 's';
+  }
+
+  function statusText(text, color) {
+    $('result-status').textContent = text;
+    $('result-status').style.color = color || 'var(--text-muted)';
+  }
+
+  function logResponse(r) {
+    if (!r) return;
+    reqLog('响应: ok=' + r.ok + (r.latencyMs ? ' · 后端耗时 ' + (r.latencyMs / 1000).toFixed(2) + 's' : ''));
+    if (r.error) reqLog('错误: ' + r.error, 'ERR');
+    if (r.raw) reqLog('原始返回 ' + r.raw.length + ' 字符' + (r.raw.length > 300 ? '，前 300 字符: ' + r.raw.slice(0, 300) : ''));
+  }
+
+  function sendOnce() {
+    var args = buildArgs();
+    if (!args) return;
+    var btn = $('btn-send');
+    btn.disabled = true;
+    beginRequest('非流式测试 · ' + state.type + (state.model ? ' · ' + state.model.id : ''));
+    statusText('请求中…');
+    $('result-area').innerHTML = '<span class="spinner"></span> 请求中…（请查看上方请求日志）';
+    clear($('result-chips'));
+    $('raw-box').textContent = '';
+    invoke('llm_test_run', { args: args }).then(function (r) {
+      endRequest(); logResponse(r); renderResult(r);
+      if (!r.ok) { statusText('失败', 'var(--error-color, #ef4444)'); toast(r.error || '请求失败', 'err'); }
+      btn.disabled = false;
+    }).catch(function (e) {
+      endRequest();
+      var msg = e.message || String(e);
+      reqLog('调用出错: ' + msg, 'ERR');
+      $('result-area').textContent = '出错: ' + msg;
+      statusText('失败', 'var(--error-color, #ef4444)');
+      toast('请求出错', 'err');
+      btn.disabled = false;
+    });
+  }
+
+  function sendStream() {
+    var args = buildArgs();
+    if (!args) return;
+    var btn = $('btn-send');
+    btn.disabled = true;
+    var area = $('result-area');
+    clear(area);
+    state.chunks = [];
+    $('chunks-details').style.display = 'none';
+    clear($('result-chips'));
+    statusText('生成中…');
+    beginRequest('流式测试 · ' + state.type + (state.model ? ' · ' + state.model.id : ''));
+    var answerNode = el('span');
+    var reasoningParts = [];
+    area.appendChild(answerNode);
+    var gotReasoning = false;
+
+    var ch = new Channel();
+    ch.onmessage = function (e) {
+      var ev = e.payload;
+      if (ev.type === 'chunk') {
+        state.chunks.push(ev.raw);
+        if (state.chunks.length === 1) reqLog('收到首个 chunk');
+        var d = $('chunks-details');
+        d.style.display = '';
+        $('chunks-summary').textContent = '原始分块数据 · ' + state.chunks.length + ' 个 chunk（生成中…）';
+        $('chunks-box').textContent = state.chunks.map(function (c, i) { return '[' + (i + 1) + '] ' + c; }).join('\n');
+      } else if (ev.type === 'delta') {
+        if (!gotReasoning && !answerNode.textContent && !ev.reasoning) reqLog('收到首个正文 delta');
+        answerNode.textContent += ev.text || '';
+        if (ev.reasoning) { gotReasoning = true; reasoningParts.push(ev.reasoning); }
+      } else if (ev.type === 'done') {
+        endRequest();
+        var r = ev.result;
+        logResponse(r);
+        reqLog('流式完成 · ' + state.chunks.length + ' 个 chunk');
+        statusText(r.parseMismatch ? '协议未匹配' : '完成');
+        $('raw-box').textContent = r.raw || '';
+        var chips = $('result-chips'); clear(chips);
+        if (r.latencyMs) chips.appendChild(el('span', { class: 'chip', text: '耗时 ' + (r.latencyMs / 1000).toFixed(2) + 's' }));
+        chips.appendChild(el('button', { class: 'chip', text: '复制结果', onclick: function () { copy(answerNode.textContent); } }));
+        if (gotReasoning) {
+          area.appendChild(el('details', {},
+            el('summary', { text: '推理过程' }),
+            el('div', { class: 'result-box', style: { marginTop: '6px' }, text: reasoningParts.join('') })
+          ));
+        }
+        if (r.parseMismatch) {
+          area.appendChild(el('div', { class: 'hint', style: { color: 'var(--error-color, #ef4444)', marginTop: '8px' }, text: '⚠ ' + (r.error || '流式未解析出正文，请查看原始分块数据') }));
+        }
+        $('chunks-summary').textContent = '原始分块数据 · ' + state.chunks.length + ' 个 chunk（展开查看每块原文）';
+        btn.disabled = false;
+      } else if (ev.type === 'error') {
+        endRequest();
+        reqLog('流式失败: ' + ev.error, 'ERR');
+        area.textContent = '失败: ' + ev.error;
+        statusText('失败', 'var(--error-color, #ef4444)');
+        toast(ev.error, 'err');
+        btn.disabled = false;
+      }
+    };
+    invoke('llm_test_stream_text', { args: args, channel: ch }).catch(function (e) {
+      endRequest();
+      reqLog('流式调用出错: ' + (e.message || e), 'ERR');
+      area.textContent = '出错: ' + (e.message || e);
+      btn.disabled = false;
+    });
+  }
+
+  // ---------- 视频 ----------
+  function sendVideo() {
+    var args = buildArgs();
+    if (!args) return;
+    var body;
+    try { body = JSON.parse(args.body); } catch (e) { body = {}; }
+    var taskKey = 'vtask_' + Date.now().toString(36);
+    state.videoTaskKey = taskKey;
+    state.videoRounds = [];
+    var timeline = $('video-timeline');
+    clear(timeline);
+    $('video-card').style.display = '';
+    $('video-task-status').textContent = '提交中…';
+    beginRequest('视频提交 · ' + (state.model ? state.model.id : ''), true);
+    clear($('video-final'));
+    var btn = $('btn-send');
+    btn.disabled = true;
+
+    invoke('llm_test_video_submit', {
+      providerId: args.providerId, protocolId: args.protocolId, modelId: args.modelId,
+      body: args.body, endpointPath: args.endpointPath, taskKey: taskKey, parseOverrides: null
+    }).then(function (sub) {
+      if (!sub.ok) {
+        reqLog('提交失败原始返回: ' + String(sub.raw || '').slice(0, 800), 'ERR');
+        throw new Error(sub.error || '提交失败');
+      }
+      reqLog('任务已提交: ' + sub.taskId + '，开始轮询');
+      $('video-task-status').textContent = '任务 ' + sub.taskId + ' · 轮询中…';
+      $('raw-box').textContent = sub.raw || '';
+      var ch = new Channel();
+      ch.onmessage = function (e) {
+        var ev = e.payload;
+        if (ev.type === 'round') {
+          state.videoRounds.push(ev);
+          reqLog('轮询第 ' + ev.index + ' 轮 · ' + ev.status + (ev.progress != null ? ' · ' + Math.round(ev.progress) + '%' : ''));
+          renderVideoRound(ev, timeline);
+          $('video-task-status').textContent = '任务 ' + sub.taskId + ' · 第 ' + ev.index + ' 轮 · ' + ev.status + (ev.progress != null ? ' (' + Math.round(ev.progress) + '%)' : '');
+        } else if (ev.type === 'done') {
+          endRequest();
+          var r = ev.result;
+          logResponse(r);
+          reqLog('视频任务结束 · 共 ' + state.videoRounds.length + ' 轮轮询');
+          $('video-task-status').textContent = r.ok ? '完成' : '失败';
+          renderVideoFinal(r);
+          btn.disabled = false;
+        } else if (ev.type === 'error') {
+          endRequest();
+          reqLog('视频任务失败: ' + ev.error, 'ERR');
+          $('video-task-status').textContent = '失败: ' + ev.error;
+          timeline.appendChild(el('div', { class: 'hint', style: { color: 'var(--error-color, #ef4444)' }, text: ev.error }));
+          toast(ev.error, 'err');
+          btn.disabled = false;
+        }
+      };
+      var interval = parseInt((formValues.interval || '5'), 10) || 5;
+      var maxRounds = parseInt((formValues.max_rounds || '60'), 10) || 60;
+      return invoke('llm_test_video_poll', {
+        providerId: args.providerId, protocolId: args.protocolId, modelId: args.modelId,
+        taskId: sub.taskId, taskKey: taskKey, body: '', endpointPath: '',
+        intervalSecs: interval, maxRounds: maxRounds, parseOverrides: null, channel: ch
+      });
+    }).catch(function (e) {
+      endRequest();
+      reqLog('视频流程出错: ' + (e.message || e), 'ERR');
+      $('video-task-status').textContent = '失败';
+      timeline.appendChild(el('div', { class: 'hint', style: { color: 'var(--error-color, #ef4444)' }, text: e.message || String(e) }));
+      toast('视频任务出错', 'err');
+      btn.disabled = false;
+    });
+  }
+
+  function renderVideoRound(ev, timeline) {
+    var item = el('div', { class: 'tl-item' });
+    item.appendChild(el('div', { class: 'tl-dot' }));
+    item.appendChild(el('div', { class: 'row', style: { justifyContent: 'space-between' } },
+      el('span', { class: 'hint', style: { margin: 0 }, text: '#' + ev.index + ' · ' + ev.status + (ev.progress != null ? ' · ' + Math.round(ev.progress) + '%' : '') }),
+      el('span', { class: 'badge', text: 'HTTP 200' })
+    ));
+    item.appendChild(el('details', {},
+      el('summary', { text: '请求 / 响应原始数据' }),
+      el('div', { class: 'json-box', style: { marginTop: '6px' } },
+        el('div', { text: 'REQ  ' + ev.request }),
+        el('div', { text: 'RES  ' + ev.response })
+      )
+    ));
+    timeline.appendChild(item);
+    timeline.parentElement.scrollTop = timeline.parentElement.scrollHeight;
+  }
+
+  function renderVideoFinal(r) {
+    var box = $('video-final');
+    clear(box);
+    box.appendChild(el('div', { class: 'hint', text: r.ok ? '视频已落盘' : (r.error || '任务未完成') }));
+    (r.files || []).forEach(function (f) {
+      box.appendChild(el('div', { class: 'hint', text: f.path }));
+      if (f.path.toLowerCase().endsWith('.mp4') || f.path.toLowerCase().endsWith('.webm')) {
+        box.appendChild(el('video', { controls: 'controls', style: { maxWidth: '100%', maxHeight: '240px', marginTop: '6px' }, src: fileUrl(f.path) }));
+      }
+    });
+    $('raw-box').textContent = r.raw || '';
+  }
+
+  // ---------- 协议编辑器 ----------
+  var PROTO_CATS = [
+    { id: 'text', label: '文本' },
+    { id: 'video', label: '视频' },
+    { id: 'image', label: '图像' },
+    { id: 'audio', label: '音频' },
+    { id: 'embedding', label: 'Embedding' },
+    { id: 'other', label: '其他' }
+  ];
+  function protoCatLabel(id) {
+    var c = PROTO_CATS.find(function (x) { return x.id === id; });
+    return c ? c.label : (id || '文本');
+  }
+  // [字段, 标签, 适用分类]（字段名与后端 ParseRules 保持一致，snake_case）
+  var PROTO_EDIT_DEFS = [
+    ['content', '正文', 'text'],
+    ['reasoning', '推理内容', 'text'],
+    ['delta', '流式增量', 'text'],
+    ['delta_reasoning', '流式推理', 'text'],
+    ['input_tokens', '输入 token', 'text'],
+    ['output_tokens', '输出 token', 'text'],
+    ['image_urls', '图片 URL', 'text'],
+    ['audio_url', '音频 URL', 'text'],
+    ['vectors', '向量', 'text'],
+    ['models', '模型列表', 'any'],
+    ['task_id', '任务 ID', 'video'],
+    ['status', '任务状态', 'video'],
+    ['progress', '进度', 'video'],
+    ['result_url', '结果 URL', 'video'],
+    ['status_success', '成功状态值', 'video'],
+    ['status_failed', '失败状态值（多个用逗号分隔）', 'video']
+  ];
+
+  function openProtocolEditor() {
+    openModal(function (modal, close) {
+      var cur = state.protocols.find(function (p) { return p.id === state.protocolId; }) || state.protocols[0];
+      var sel = el('select');
+      state.protocols.forEach(function (p) {
+        sel.appendChild(el('option', { value: p.id, text: p.name + ' [' + protoCatLabel(p.category) + ']' + (p.builtin ? '（预设）' : '（自定义）') }));
+      });
+      sel.value = cur.id;
+      var nameInput = el('input', { type: 'text', placeholder: '协议名称' });
+      var catSel = el('select');
+      PROTO_CATS.forEach(function (c) { catSel.appendChild(el('option', { value: c.id, text: c.label })); });
+      var fields = {};
+      var sample = el('textarea', { rows: 4, placeholder: '粘贴一段样例响应 JSON 或 SSE 原文' });
+      sample.className = 'mono';
+      var preview = el('div', { class: 'json-box', text: '点击「预览解析」查看提取结果' });
+      var saveArea = el('div');
+      var delBtn = el('button', {
+        class: 'btn danger', text: '删除该自定义协议',
+        onclick: function () {
+          if (!cur || cur.builtin) return;
+          if (!window.confirm('删除自定义协议「' + cur.name + '」？')) return;
+          invoke('llm_test_remove_protocol', { id: cur.id }).then(function () {
+            toast('已删除', 'ok'); close(); loadProtocols();
+          }).catch(function (e) { toast('删除失败: ' + (e.message || e), 'err'); });
+        }
+      });
+
+      function showDefs(cat) {
+        return PROTO_EDIT_DEFS.filter(function (d) {
+          if (cat === 'other') return true;
+          return d[2] === 'any' || d[2] === cat;
+        });
+      }
+
+      function renderRules(p) {
+        cur = p;
+        nameInput.value = p.name || '';
+        catSel.value = p.category || 'text';
+        delBtn.style.display = p.builtin ? 'none' : '';
+        clear(saveArea);
+        fields = {};
+        showDefs(catSel.value).forEach(function (d) {
+          var key = d[0], label = d[1];
+          var input = el('input', { type: 'text', class: 'mono' });
+          input.value = (p.parse && p.parse[key]) || '';
+          fields[key] = input;
+          saveArea.appendChild(el('label', { class: 'lbl', text: label }));
+          saveArea.appendChild(input);
+        });
+        if (!p.builtin) {
+          saveArea.appendChild(el('button', {
+            class: 'btn primary sm', style: { marginTop: '12px' }, text: '保存该协议的解析规则',
+            onclick: function () {
+              var np = JSON.parse(JSON.stringify(p));
+              np.name = nameInput.value.trim() || p.name;
+              np.category = catSel.value;
+              np.parse = collectParse(p.parse);
+              invoke('llm_test_save_protocol', { protocol: np }).then(function () {
+                toast('已保存', 'ok'); close(); loadProtocols();
+              }).catch(function (e) { toast('保存失败: ' + (e.message || e), 'err'); });
+            }
+          }));
+        } else {
+          saveArea.appendChild(el('div', { class: 'hint', style: { marginTop: '8px' }, text: '预设协议只读；点「另存为自定义协议」后可修改并保存。' }));
+        }
+      }
+      function collectParse(base) {
+        var o = JSON.parse(JSON.stringify(base || {}));
+        Object.keys(fields).forEach(function (k) { o[k] = fields[k].value.trim(); });
+        return o;
+      }
+      sel.addEventListener('change', function () {
+        renderRules(state.protocols.find(function (p) { return p.id === sel.value; }) || cur);
+      });
+      catSel.addEventListener('change', function () {
+        var vals = collectParse(cur.parse);
+        var tmp = JSON.parse(JSON.stringify(cur));
+        tmp.parse = vals;
+        tmp.category = catSel.value;
+        var keepName = nameInput.value;
+        renderRules(tmp);
+        nameInput.value = keepName;
+      });
+
+      modal.appendChild(el('h3', { text: '协议解析规则' }));
+      modal.appendChild(el('p', { class: 'sub', text: '协议按分类归入对应测试类型（文本/视频/图像等），JSONPath 规则决定如何从原始响应里提取正文、任务 ID、状态、结果地址等' }));
+      modal.appendChild(el('label', { class: 'lbl', text: '协议' })); modal.appendChild(sel);
+      modal.appendChild(el('div', { class: 'grid2' },
+        el('div', {},
+          el('label', { class: 'lbl', text: '协议名称' }), nameInput,
+          el('label', { class: 'lbl', text: '协议分类' }), catSel
+        ),
+        el('div', {})
+      ));
+      modal.appendChild(el('div', { class: 'grid2', style: { marginTop: '4px' } },
+        el('div', {},
+          el('label', { class: 'lbl', text: '解析规则（字段 → JSONPath）' }),
+          saveArea
+        ),
+        el('div', {},
+          el('label', { class: 'lbl', text: '样例响应 · 实时预览' }),
+          sample,
+          el('button', {
+            class: 'btn sm', style: { marginTop: '8px' }, text: '预览解析',
+            onclick: function () {
+              var rules = collectParse(cur.parse);
+              invoke('llm_test_preview_parse', { sample: sample.value, rules: rules }).then(function (r) {
+                if (!r.ok) { preview.textContent = r.error || '未解析出字段'; return; }
+                preview.textContent = Object.keys(r.fields).map(function (k) { return k + '  →  ' + r.fields[k]; }).join('\n');
+              }).catch(function (e) { preview.textContent = '出错: ' + (e.message || e); });
+            }
+          }),
+          preview
+        )
+      ));
+      modal.appendChild(el('div', { class: 'footer' },
+        delBtn,
+        el('button', {
+          class: 'btn', text: '另存为自定义协议',
+          onclick: function () {
+            var np = JSON.parse(JSON.stringify(cur));
+            np.id = 'custom_' + Date.now().toString(36);
+            np.name = nameInput.value.trim() || ('自定义协议 ' + new Date().toLocaleTimeString());
+            np.category = catSel.value;
+            np.builtin = false;
+            np.parse = collectParse(cur.parse);
+            invoke('llm_test_save_protocol', { protocol: np }).then(function () {
+              toast('已另存为自定义协议', 'ok');
+              close();
+              loadProtocols().then(function () {
+                state.protocolId = np.id;
+                renderProtocolTabs();
+                regenerateBody();
+              });
+            }).catch(function (e) { toast('失败: ' + (e.message || e), 'err'); });
+          }
+        }),
+        el('button', { class: 'btn primary', onclick: close, text: '关闭' })
+      ));
+      renderRules(cur);
+    });
+  }
+
+  function loadProtocols() {
+    return invoke('llm_test_list_protocols').then(function (list) {
+      state.protocols = list;
+      if (!list.find(function (p) { return p.id === state.protocolId; })) state.protocolId = list.length ? list[0].id : '';
+      ensureProtocolForType();
+      renderProtocolTabs();
+      regenerateBody();
+    }).catch(function (e) { toast('加载协议失败: ' + (e.message || e), 'err'); });
+  }
+
+  // ---------- 其它操作 ----------
+  function copy(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { toast('已复制', 'ok'); }).catch(function () { fallbackCopy(text); });
+    } else fallbackCopy(text);
+  }
+  function fallbackCopy(text) {
+    var ta = el('textarea', { style: { position: 'fixed', opacity: '0' } });
+    ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); toast('已复制', 'ok'); } catch (e) { toast('复制失败', 'err'); }
+    document.body.removeChild(ta);
+  }
+
+  // ---------- 后端日志查看 ----------
+  function openBackendLog() {
+    openModal(function (modal, close) {
+      var info = el('div', { class: 'hint', text: '日志路径加载中…' });
+      var box = el('div', { class: 'json-box', style: { minHeight: '220px', maxHeight: '52vh' }, text: '加载中…' });
+      function load() {
+        invoke('llm_test_read_log', { tail: 400 }).then(function (r) {
+          info.textContent = '日志文件：' + r.path + '（' + r.size + ' 字节，仅显示末尾 400 行）';
+          box.textContent = r.content || '暂无日志（还没有发起过请求或尚未写入）';
+          box.scrollTop = box.scrollHeight;
+        }).catch(function (e) {
+          box.textContent = '读取失败: ' + (e.message || e);
+        });
+      }
+      modal.appendChild(el('h3', { text: '后端日志' }));
+      modal.appendChild(el('p', { class: 'sub', text: '统一写入数据目录下 logs/app.log（前后端日志同文件，超过 2MB 自动轮转为 .1）' }));
+      modal.appendChild(info);
+      modal.appendChild(box);
+      modal.appendChild(el('div', { class: 'footer' },
+        el('button', { class: 'btn sm', text: '刷新', onclick: load }),
+        el('button', { class: 'btn sm', text: '复制全部', onclick: function () { copy(box.textContent); } }),
+        el('button', { class: 'btn sm', text: '打开日志目录', onclick: function () { invoke('llm_test_open_log_dir').catch(function (e) { toast(e.message || String(e), 'err'); }); } }),
+        el('button', { class: 'btn primary', text: '关闭', onclick: close })
+      ));
+      load();
+    });
+  }
+
+  function bind() {
+    $('btn-add-provider').onclick = function () { openProviderEditor(); };
+    $('btn-fetch-models').onclick = fetchModels;
+    $('btn-add-model').onclick = addManualModel;
+    $('manual-model-id').onkeydown = function (e) { if (e.key === 'Enter') addManualModel(); };
+    var typeSel = $('manual-model-type');
+    if (typeSel) {
+      TYPES.forEach(function (t) {
+        var op = el('option', { value: t.id, text: t.label });
+        typeSel.appendChild(op);
+      });
+    }
+    $('btn-send').onclick = send;
+    $('btn-proto-editor').onclick = openProtocolEditor;
+    $('btn-backend-log').onclick = openBackendLog;
+    $('btn-regen-body').onclick = regenerateBody;
+    $('btn-clear-log').onclick = function () { logLines = []; $('req-log').textContent = '已清空'; };
+    $('req-path').oninput = updateRequestPreview;
+    $('req-body').oninput = updateRequestPreview;
+    $('chk-stream').onchange = regenerateBody;
+    $('btn-copy-raw').onclick = function () { copy($('raw-box').textContent); };
+    $('btn-open-dir').onclick = function () { invoke('llm_test_open_artifact_dir', {}).catch(function (e) { toast(e.message || String(e), 'err'); }); };
+    $('btn-open-videos').onclick = function () { invoke('llm_test_open_artifact_dir', { kind: 'videos' }).catch(function (e) { toast(e.message || String(e), 'err'); }); };
+    $('btn-video-cancel').onclick = function () {
+      if (!state.videoTaskKey) return;
+      invoke('llm_test_video_cancel', { taskKey: state.videoTaskKey }).then(function () {
+        toast('已请求停止轮询'); $('video-task-status').textContent = '正在停止…';
+      }).catch(function (e) { toast(e.message || String(e), 'err'); });
+    };
+    $('btn-export-video').onclick = function () {
+      var text = JSON.stringify(state.videoRounds, null, 2);
+      copy(text);
+    };
+  }
+
+  function init() {
+    bind();
+    renderTypeTabs();
+    updateTypeVisibility();
+    Promise.all([loadProtocols(), loadProviders()]).then(function () {
+      renderTypeTabs();
+      renderForm();
+    });
+    window.addEventListener('message', function (e) {
+      if (!e.data) return;
+      if (e.data.type === 'themeChange' && global.ThemeManager) {
+        ThemeManager.applyTheme(e.data.theme);
+      } else if (e.data.type === 'fontChange' && global.ThemeManager) {
+        ThemeManager.applyFonts(e.data.fontSans, e.data.fontMono);
+      }
+    });
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})(window);

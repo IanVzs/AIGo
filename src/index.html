@@ -144,6 +144,11 @@
               <path d="M21 6h-2v9H6v2c0 .55.45 1 1 1h11l4 4V7c0-.55-.45-1-1-1zm-4 6V3c0-.55-.45-1-1-1H3c-.55 0-1 .45-1 1v14l4-4h10c.55 0 1-.45 1-1z"></path>
             </svg>
           </div>
+          <div class="nav-item" data-tab="llmtest" title="模型测试台">
+            <svg class="nav-icon" viewBox="0 0 24 24">
+              <path d="M9 3h6M10 3v6.2L4.6 18a2 2 0 0 0 1.7 3h11.4a2 2 0 0 0 1.7-3L14 9.2V3M7.5 15h9"/>
+            </svg>
+          </div>
           <div class="nav-item" data-tab="settings" title="Settings">
             <svg class="nav-icon" viewBox="0 0 24 24">
               <circle cx="12" cy="12" r="3"/>
@@ -163,6 +168,9 @@
           <div id="tools" class="page active">
             <iframe data-src="tools.html" frameborder="0" id="tools-iframe"></iframe>
           </div>
+          <div id="llmtest" class="page">
+            <iframe data-src="llm-test.html" frameborder="0" id="llmtest-iframe"></iframe>
+          </div>
           <div id="settings" class="page">
             <iframe data-src="settings.html" frameborder="0" id="settings-iframe"></iframe>
           </div>
@@ -178,6 +186,7 @@
       let currentFonts = { fontSans: 'inter', fontMono: 'jetbrains' };
       let iframes = {
         chat: document.getElementById('chat-iframe'),
+        llmtest: document.getElementById('llmtest-iframe'),
         db: document.getElementById('db-iframe'),
         tools: document.getElementById('tools-iframe'),
         settings: document.getElementById('settings-iframe')

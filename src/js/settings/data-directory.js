@@ -332,9 +332,55 @@
     });
   }
 
+  // ---------- 测试产物路径 ----------
+  async function loadArtifactDir() {
+    var input = document.getElementById('artifact-dir-input');
+    if (!input) return;
+    try {
+      var cfg = await SettingsTauri.getApi().invoke('llm_test_get_config');
+      input.value = cfg.artifact_dir || '';
+    } catch (e) {
+      console.error('加载测试产物路径失败:', e);
+    }
+  }
+
+  async function selectArtifactDirectory() {
+    var api;
+    try {
+      api = SettingsTauri.getApi();
+      var selected = await api.dialogOpen({
+        directory: true,
+        multiple: false,
+        defaultPath: currentDataDir,
+      });
+      if (!selected) return;
+      var cfg = await api.invoke('llm_test_set_artifact_dir', { path: selected });
+      document.getElementById('artifact-dir-input').value = cfg.artifact_dir || '';
+      await showAlertModal('已设置', '测试产物将保存到：\n' + selected, 'success');
+    } catch (e) {
+      console.error('选择测试产物目录失败:', e);
+      await showAlertModal('出错', String(e), 'error');
+    }
+  }
+
+  async function resetArtifactDirectory() {
+    try {
+      var cfg = await SettingsTauri.getApi().invoke('llm_test_set_artifact_dir', { path: '' });
+      document.getElementById('artifact-dir-input').value = '';
+      await showAlertModal('已恢复默认', '测试产物将保存到数据目录下的 llm_test_artifacts', 'success');
+    } catch (e) {
+      await showAlertModal('出错', String(e), 'error');
+    }
+  }
+
   global.selectDataDirectory = selectDataDirectory;
+  global.selectArtifactDirectory = selectArtifactDirectory;
+  global.resetArtifactDirectory = resetArtifactDirectory;
 
   global.SettingsDataDirectory = {
-    init: loadDataDirectory,
+    init: function () {
+      loadDataDirectory();
+      loadArtifactDir();
+    },
   };
 })(window);
