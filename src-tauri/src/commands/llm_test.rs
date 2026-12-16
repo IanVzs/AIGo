@@ -555,7 +555,53 @@ fn pick_all(value: &Value, path: &str) -> Vec<String> {
     if path.trim().is_empty() {
         return Vec::new();
     }
-    jsonpath(value, path).iter().filter_map(value_as_text).collect()
+    // 支持用 || 分隔多个候选路径：返回第一个能取到值的路径的结果
+    let mut out = Vec::new();
+    for part in path.split("||") {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        out = jsonpath(value, p).iter().filter_map(value_as_text).collect();
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    out
+}
+
+/// 提取 HTTP 200 但业务失败（如 code != 200 / data.errors）时的错误信息
+fn extract_business_error(value: &Value) -> Option<String> {
+    let code = pick_first(value, "$.code");
+    let code_is_err = match code.as_deref() {
+        Some(c) => !c.is_empty() && c != "200" && c != "0",
+        None => false,
+    };
+    let err_paths = pick_all(value, "$.data.errors[*].path");
+    let err_msgs = pick_all(value, "$.data.errors[*].message");
+    let errors: Vec<String> = err_paths
+        .iter()
+        .zip(err_msgs.iter())
+        .map(|(p, m)| format!("{}: {}", p, m))
+        .collect();
+    if !code_is_err && errors.is_empty() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if code_is_err {
+        if let Some(c) = code {
+            parts.push(format!("code {}", c));
+        }
+    }
+    if let Some(m) = pick_first(value, "$.message") {
+        if !m.trim().is_empty() {
+            parts.push(m.trim().to_string());
+        }
+    }
+    if !errors.is_empty() {
+        parts.push(errors.join("; "));
+    }
+    Some(parts.join(" · "))
 }
 
 // ============================================================
@@ -707,6 +753,59 @@ fn builtin_protocols() -> Vec<ProtocolConfig> {
     p.endpoints.insert("embedding".into(), ep("POST", "/models/{model}:embedContent", gem_headers()));
     out.push(p);
 
+    // Images (OpenAI 兼容)
+    let mut p = ProtocolConfig {
+        id: "openai_image".into(),
+        name: "Images (OpenAI 兼容)".into(),
+        builtin: true,
+        category: "image".into(),
+        endpoints: HashMap::new(),
+        parse: ParseRules {
+            models: "$.data[*].id".into(),
+            image_urls: "$.data[*].url".into(),
+            ..Default::default()
+        },
+    };
+    p.endpoints.insert("list".into(), ep("GET", "/models", bearer()));
+    p.endpoints.insert("image".into(), ep("POST", "/images/generations", bearer()));
+    out.push(p);
+
+    // Audio (OpenAI 兼容)
+    let mut p = ProtocolConfig {
+        id: "openai_audio".into(),
+        name: "Audio (OpenAI 兼容)".into(),
+        builtin: true,
+        category: "audio".into(),
+        endpoints: HashMap::new(),
+        parse: ParseRules {
+            models: "$.data[*].id".into(),
+            audio_url: "$.data[*].url".into(),
+            ..Default::default()
+        },
+    };
+    p.endpoints.insert("list".into(), ep("GET", "/models", bearer()));
+    let mut audio_ep = ep("POST", "/audio/speech", bearer());
+    audio_ep.binary = true;
+    p.endpoints.insert("audio".into(), audio_ep);
+    out.push(p);
+
+    // Embeddings (OpenAI 兼容)
+    let mut p = ProtocolConfig {
+        id: "openai_embedding".into(),
+        name: "Embeddings (OpenAI 兼容)".into(),
+        builtin: true,
+        category: "embedding".into(),
+        endpoints: HashMap::new(),
+        parse: ParseRules {
+            models: "$.data[*].id".into(),
+            vectors: "$.data[*].embedding".into(),
+            ..Default::default()
+        },
+    };
+    p.endpoints.insert("list".into(), ep("GET", "/models", bearer()));
+    p.endpoints.insert("embedding".into(), ep("POST", "/embeddings", bearer()));
+    out.push(p);
+
     // 小马算力视频协议（/v1/aigc/video/generate + /v1/aigc/tasks/{task_id}）
     let mut p = ProtocolConfig {
         id: "tokenpony_video".into(),
@@ -718,7 +817,7 @@ fn builtin_protocols() -> Vec<ProtocolConfig> {
             models: "$.data[*].id".into(),
             task_id: "$.data.id".into(),
             status: "$.data.task_status".into(),
-            result_url: "$.data.result.output".into(),
+            result_url: "$.data.result.output||$.data.result.result".into(),
             status_success: "COMPLETED".into(),
             status_failed: "FAILED,CANCELED".into(),
             ..Default::default()
@@ -836,7 +935,7 @@ fn send_request(
         method.to_ascii_uppercase(),
         url,
         masked_headers.join(" | "),
-        truncate_chars(body.unwrap_or(""), 3000)
+        truncate_chars(body.unwrap_or(""), 6000)
     ));
     let started = Instant::now();
     let resp = match builder.send() {
@@ -870,7 +969,7 @@ fn send_request(
         status,
         started.elapsed().as_millis(),
         if content_type.is_empty() { "-" } else { &content_type },
-        truncate_chars(&text, 3000)
+        truncate_chars(&text, 6000)
     ));
     Ok(HttpOutcome {
         status,
@@ -1851,17 +1950,27 @@ pub async fn llm_test_video_submit(args: VideoSubmitArgs) -> Result<RunResult, S
         let value = parse_json_loose(&raw).ok();
         let task_id = value.as_ref().and_then(|v| pick_first(v, &rules.task_id)).unwrap_or_default();
         if task_id.trim().is_empty() {
+            let biz = value
+                .as_ref()
+                .and_then(extract_business_error)
+                .unwrap_or_default();
+            let msg = if biz.is_empty() {
+                "未从提交响应中解析到任务 ID，请检查协议的「任务 ID」解析规则（taskId）".to_string()
+            } else {
+                format!("提交被拒绝（HTTP {}，未生成任务）: {}", outcome.status, biz)
+            };
             log(&format!(
-                "VIDEO_SUBMIT no task_id parsed (taskId rule = {:?}), raw: {}",
+                "VIDEO_SUBMIT failed: {} | taskId rule = {:?} | raw: {}",
+                msg,
                 rules.task_id,
-                truncate_chars(&raw, 1000)
+                truncate_chars(&raw, 2000)
             ));
             return Ok(RunResult {
                 ok: false,
                 raw,
                 parsed: value,
                 latency_ms: latency,
-                error: Some("未从提交响应中解析到任务 ID，请检查协议的「任务 ID」解析规则（taskId）".into()),
+                error: Some(msg),
                 ..Default::default()
             });
         }
@@ -2074,12 +2183,19 @@ pub async fn llm_test_video_poll(args: VideoPollArgs, channel: Channel<VideoStre
                 .and_then(|s| s.parse::<f64>().ok());
             last_status = status.clone();
             last_progress = progress;
+            if status.is_empty() {
+                if let Some(biz) = value.as_ref().and_then(extract_business_error) {
+                    error = Some(format!("轮询返回业务错误: {}", biz));
+                    log(&format!("VIDEO_POLL #{} business error: {}", round, biz));
+                    break;
+                }
+            }
             log(&format!(
                 "VIDEO_POLL #{} status={} progress={:?} body={}",
                 round,
                 if status.is_empty() { "(未解析到状态)" } else { &status },
                 progress,
-                truncate_chars(&outcome.text, 1500)
+                truncate_chars(&outcome.text, 2000)
             ));
             let req_display = format!("{} {}", endpoint.method, url);
             let _ = channel.send(VideoStreamEvent::Round {

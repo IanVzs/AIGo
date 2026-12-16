@@ -6,7 +6,13 @@
 (function (global) {
   'use strict';
 
-  var T = global.__TAURI__ || (global.parent && global.parent.__TAURI__);
+  // Tauri 的 Channel 回调是在顶层窗口执行的，iframe 内必须优先使用父窗口的 __TAURI__，
+  // 否则回调注册在 iframe 里，后端 Channel 消息永远送不到。
+  var parentTauri = null;
+  try {
+    if (global.parent && global.parent !== global) parentTauri = global.parent.__TAURI__ || null;
+  } catch (e) { parentTauri = null; }
+  var T = parentTauri || global.__TAURI__;
   if (!T) { console.error('[llm-test] Tauri API 不可用'); return; }
   var invoke = T.core.invoke;
   var Channel = T.core.Channel;
@@ -247,16 +253,37 @@
   function addManualModel() {
     var p = provider();
     if (!p) return toast('请先选择供应商', 'err');
-    var input = $('manual-model-id');
-    var id = input.value.trim();
-    if (!id) return toast('请输入模型 ID', 'err');
-    p.models = p.models || [];
-    if (p.models.some(function (m) { return m.id === id; })) return toast('该模型已在列表中', 'err');
-    var type = $('manual-model-type').value || 'text';
-    p.models.push({ id: id, type: type, fetched_at: new Date().toISOString(), name: '' });
-    input.value = '';
-    renderModels();
-    persistModels().then(function () { toast('已添加模型 ' + id, 'ok'); });
+    openModal(function (modal, close) {
+      var typeSel = el('select');
+      TYPES.forEach(function (t) { typeSel.appendChild(el('option', { value: t.id, text: t.label })); });
+      var idInput = el('input', { type: 'text', class: 'mono', placeholder: '如 wan3.0-video / deepseek-chat', spellcheck: 'false' });
+      function submit() {
+        var id = idInput.value.trim();
+        if (!id) return toast('请输入模型 ID', 'err');
+        p.models = p.models || [];
+        if (p.models.some(function (m) { return m.id === id; })) return toast('该模型已在列表中', 'err');
+        var type = typeSel.value || 'text';
+        p.models.push({ id: id, type: type, fetched_at: new Date().toISOString(), name: '' });
+        invoke('llm_test_save_models', { id: p.id, models: p.models }).then(function () {
+          toast('已添加模型 ' + id, 'ok');
+          close();
+          renderModels();
+          $('fetch-status').textContent = '共 ' + p.models.length + ' 个 · 本地已保存';
+        }).catch(function (e) { toast('保存模型列表失败: ' + (e.message || e), 'err'); });
+      }
+      modal.appendChild(el('h3', { text: '手动添加模型' }));
+      modal.appendChild(el('p', { class: 'sub', text: '供应商：' + p.name + '（API 返回列表与实际支持不一致时可手动补充）' }));
+      modal.appendChild(el('label', { class: 'lbl', text: '模型 ID' }));
+      modal.appendChild(idInput);
+      modal.appendChild(el('label', { class: 'lbl', text: '模型类型' }));
+      modal.appendChild(typeSel);
+      idInput.onkeydown = function (e) { if (e.key === 'Enter') submit(); };
+      modal.appendChild(el('div', { class: 'footer' },
+        el('button', { class: 'btn', text: '取消', onclick: close }),
+        el('button', { class: 'btn primary', text: '添加', onclick: submit })
+      ));
+      setTimeout(function () { idInput.focus(); }, 0);
+    });
   }
 
   function removeModel(m) {
@@ -293,12 +320,13 @@
   // 协议切换与流式只对文本类型有意义，其它类型隐藏
   function updateTypeVisibility() {
     var isText = state.type === 'text';
-    $('proto-row').style.display = isText ? '' : 'none';
+    // 协议栏对所有类型可见：按当前模型类型筛选出适用协议（文本/视频/图像…）
+    $('proto-row').style.display = '';
     $('stream-label').style.display = isText ? '' : 'none';
     $('chk-stream').disabled = !isText;
     $('stream-hint').textContent = isText
       ? '协议切换与流式仅对文本模型生效；流式逐字输出并保留每个 chunk 原文'
-      : '图片/视频/音频/Embedding 按各自接口直接测试，无需选择协议';
+      : '协议按当前模型类型筛选（如视频会显示小马算力 / Wan 官方协议）；流式仅文本类型可用';
   }
 
   function fetchModels() {
@@ -338,27 +366,33 @@
   }
 
   // ---------- 协议 ----------
+  // 协议按分类严格匹配当前模型类型（Chat Completions 仅文本，不再作为通用协议）
   function protocolListForType(type) {
-    var own = state.protocols.filter(function (p) { return (p.category || 'text') === type; });
-    var compat = state.protocols.filter(function (p) {
-      return (p.category || 'text') !== type && !!(p.endpoints && p.endpoints[type]);
-    });
-    var list = own.concat(compat);
-    return list.length ? list : state.protocols.slice();
+    return state.protocols.filter(function (p) { return (p.category || 'text') === type; });
   }
 
   function ensureProtocolForType() {
     var list = protocolListForType(state.type);
     if (!list.some(function (p) { return p.id === state.protocolId; })) {
-      state.protocolId = list.length ? list[0].id : state.protocolId;
+      state.protocolId = list.length ? list[0].id : '';
     }
   }
 
   function renderProtocolTabs() {
     var box = $('proto-tabs');
     clear(box);
-    ensureProtocolForType();
-    protocolListForType(state.type).forEach(function (p) {
+    var list = protocolListForType(state.type);
+    if (!list.some(function (p) { return p.id === state.protocolId; })) {
+      state.protocolId = list.length ? list[0].id : '';
+    }
+    if (!list.length) {
+      box.appendChild(el('span', {
+        class: 'hint', style: { margin: 0 },
+        text: '该类型暂无协议，请到「协议解析规则」另存为自定义协议并选择对应分类'
+      }));
+      return;
+    }
+    list.forEach(function (p) {
       box.appendChild(el('button', {
         class: 'btn sm' + (p.id === state.protocolId ? ' on' : ''),
         title: p.name + (p.builtin ? '' : '（自定义）'),
@@ -405,9 +439,10 @@
     ],
     video: [
       { key: 'prompt', label: 'Prompt', type: 'textarea', rows: 3, value: '镜头缓缓推近雨夜的城市天际线' },
-      { key: 'resolution', label: '分辨率（480P / 720P / 1080P）', type: 'text', value: '720P' },
+      { key: 'reference_images', label: '参考素材 URL（每行一个，留空=不传 media）', type: 'textarea', rows: 4, value: '' },
+      { key: 'resolution', label: '分辨率（480P / 720P / 1080P）', type: 'text', value: '480P' },
       { key: 'ratio', label: '宽高比（16:9 / 9:16 / adaptive …）', type: 'text', value: '16:9' },
-      { key: 'duration', label: '时长（秒，整数）', type: 'text', value: '5' },
+      { key: 'duration', label: '时长（秒，整数）', type: 'text', value: '3' },
       { key: 'interval', label: '轮询间隔（秒）', type: 'text', value: '10' },
       { key: 'max_rounds', label: '最大轮询次数', type: 'text', value: '60' }
     ],
@@ -430,19 +465,106 @@
     formValues = {};
     var defs = FORM_DEFS[state.type] || [];
     defs.forEach(function (d) {
-      box.appendChild(el('label', { class: 'lbl', text: d.label }));
+      var field = el('div', { 'data-field': d.key });
+      field.appendChild(el('label', { class: 'lbl', text: d.label }));
       var input;
       if (d.type === 'textarea') {
         input = el('textarea', { rows: d.rows || 3, 'data-key': d.key });
+      } else if (d.type === 'select') {
+        input = el('select', { 'data-key': d.key });
+        (d.options || []).forEach(function (op) {
+          input.appendChild(el('option', { value: op.value, text: op.label }));
+        });
+        input.addEventListener('change', function () { formValues[d.key] = input.value; regenerateBody(); });
       } else {
         input = el('input', { type: 'text', 'data-key': d.key });
       }
       input.value = d.value;
-      input.addEventListener('input', function () { formValues[d.key] = input.value; regenerateBody(); });
+      if (d.type !== 'select') {
+        input.addEventListener('input', function () { formValues[d.key] = input.value; regenerateBody(); });
+      }
       formValues[d.key] = d.value;
-      box.appendChild(input);
+      field.appendChild(input);
+      if (d.key === 'reference_images') {
+        input.placeholder = '每行一个 URL；留空 = 不传 media\n不写 ---：全部是参考图（reference_image）\n写一条 ---：前段=首帧，后段=参考图（例：url1 / --- / url2；url1 / --- 仅首帧；--- / url2 仅尾帧）\n写两条 ---：三段依次是 首帧 / 参考图 / 尾帧（首尾帧仅适用于图片）\n视频/音频素材可写「类型 URL」（如 reference_video https://x.com/a.mp4），或按 .mp4/.mp3 等扩展名自动识别';
+      }
+      box.appendChild(field);
     });
     regenerateBody();
+  }
+
+  // 协议对应的首帧/尾帧 type 名称（参考图统一为 reference_image）
+  function mediaTypeNames(protoId) {
+    if (protoId === 'tokenpony_video') {
+      // 小马算力实际网关校验要求 first_frame / last_frame（文档写 first_image/last_image，以接口为准）
+      return { first: 'first_frame', last: 'last_frame', ref: 'reference_image' };
+    }
+    return { first: 'first_frame', last: 'last_frame', ref: 'reference_image' };
+  }
+
+  /**
+   * 解析参考素材输入（分隔线为单独一行的 3 个及以上短横线）：
+   * - 0 条分隔线：全部是参考图 reference_image
+   * - 1 条分隔线：前段=首帧、后段=参考图
+   *     url1 / --- / url2  => 首帧 url1 + 参考图 url2
+   *     url1 / ---         => 仅首帧
+   *     --- / url2         => 仅尾帧（前段为空时后段按尾帧处理）
+   * - 2 条及以上分隔线：第一段=首帧、中间段=参考图、最后一段=尾帧
+   *     url1 / --- / --- / url2 => 首帧 + 尾帧
+   *     url1 / --- / url2 / --- / url3 => 首帧 + 参考图 + 尾帧
+   */
+  function parseMediaEntries(protoId) {
+    var names = mediaTypeNames(protoId);
+    var lines = String(formValues.reference_images || '').split(/\r?\n/).map(function (s) { return s.trim(); });
+    var sections = [[]];
+    lines.forEach(function (line) {
+      if (/^-{3,}$/.test(line)) {
+        sections.push([]);
+      } else if (line) {
+        sections[sections.length - 1].push(line);
+      }
+    });
+    var out = [];
+    var EXPLICIT_TYPES = ['reference_image', 'reference_video', 'reference_audio', 'first_frame', 'last_frame', 'first_image', 'last_image', 'file', 'link'];
+    function push(list, defaultType) {
+      list.forEach(function (raw) {
+        var type = defaultType;
+        var url = raw;
+        // 支持 "类型 URL" 前缀显式指定类型，如：reference_video https://x/demo.mp4
+        var m = raw.match(/^([a-z_]+)\s+(\S+)$/i);
+        if (m && EXPLICIT_TYPES.indexOf(m[1].toLowerCase()) !== -1) {
+          type = m[1].toLowerCase();
+          url = m[2];
+        } else {
+          // 视频/音频素材没有首尾帧概念：按扩展名自动改用 reference_video / reference_audio
+          var cleanUrl = url.split(/[?#]/)[0].toLowerCase();
+          if (/\.(mp4|mov|webm|mkv|avi|m4v)$/.test(cleanUrl)) {
+            type = 'reference_video';
+          } else if (/\.(mp3|wav|m4a|aac|ogg|flac)$/.test(cleanUrl)) {
+            type = 'reference_audio';
+          }
+        }
+        out.push({ type: type, url: url });
+      });
+    }
+    var sepCount = sections.length - 1;
+    if (sepCount === 0) {
+      push(sections[0], names.ref);
+      return out;
+    }
+    if (sepCount === 1) {
+      if (!sections[0].length) {
+        push(sections[1], names.last);
+      } else {
+        push(sections[0], names.first);
+        push(sections[1], names.ref);
+      }
+      return out;
+    }
+    push(sections[0], names.first);
+    for (var i = 1; i < sections.length - 1; i++) push(sections[i], names.ref);
+    push(sections[sections.length - 1], names.last);
+    return out;
   }
 
   function buildBodyForType() {
@@ -481,6 +603,7 @@
     } else if (state.type === 'video') {
       var dur = parseInt(v.duration, 10);
       if (isNaN(dur)) dur = 5;
+      var media = parseMediaEntries(protoId);
       if (protoId === 'wan_video') {
         obj = {
           model: modelId,
@@ -492,6 +615,7 @@
             audio: true
           }
         };
+        if (media.length) obj.input.media = media;
       } else if (protoId === 'tokenpony_video') {
         obj = {
           model: modelId,
@@ -500,6 +624,7 @@
           ratio: v.ratio || '16:9',
           duration: dur
         };
+        if (media.length) obj.media = media;
       } else {
         obj = { model: modelId, prompt: v.prompt || '', duration: v.duration || '5', resolution: v.resolution || '720P' };
       }
@@ -574,6 +699,7 @@
   function send() {
     if (!provider()) return toast('请先选择供应商', 'err');
     if (!activeModel()) return toast('请先选择模型', 'err');
+    if (!protocol()) return toast('当前类型没有可用协议，请到「协议解析规则」中另存为自定义协议并选择对应分类', 'err');
     if (state.type === 'text' && $('chk-stream').checked) return sendStream();
     if (state.type === 'video') return sendVideo();
     return sendOnce();
@@ -584,7 +710,7 @@
     clear(area);
     $('result-status').textContent = r.ok ? '完成' : '失败';
     $('result-status').style.color = r.ok ? 'var(--text-muted)' : 'var(--error-color, #ef4444)';
-    var text = r.text || (r.ok ? '(无正文)' : '');
+    var text = r.text || '';
     if (r.text) {
       if (state.type === 'embedding') {
         area.appendChild(el('div', { class: 'mono', style: { fontSize: '11.5px', lineHeight: '1.6', whiteSpace: 'pre-wrap' }, text: text }));
@@ -593,13 +719,37 @@
         area.appendChild(pre);
       }
     }
+    if (!r.ok && r.error) {
+      area.appendChild(el('div', { style: { color: 'var(--error-color, #ef4444)', whiteSpace: 'pre-wrap', lineHeight: '1.6', fontSize: '12px' }, text: '失败: ' + r.error }));
+    }
+    if (r.ok && state.type === 'embedding' && !r.text) {
+      var vecInfo = '';
+      try {
+        var data = r.parsed && r.parsed.data;
+        if (Array.isArray(data) && data.length) {
+          var dim = data[0] && data[0].embedding && data[0].embedding.length;
+          vecInfo = '，共 ' + data.length + ' 条' + (dim ? '，维度 ' + dim : '');
+        }
+      } catch (e) {}
+      area.appendChild(el('div', { class: 'hint', text: 'Embedding 请求成功' + vecInfo + '，向量文件见下方路径；原始返回可在「原始返回数据」中查看' }));
+    }
+    if (r.ok && state.type === 'video' && (!r.files || !r.files.length)) {
+      area.appendChild(el('div', { class: 'hint', text: '任务完成' + (r.status ? '（' + r.status + '）' : '') + '，但未发现已落盘文件，请查看原始返回' }));
+    }
     if (r.files && r.files.length) {
       r.files.forEach(function (f) {
         if (f.kind === 'images') {
           area.appendChild(el('img', { class: 'result-img', src: fileUrl(f.path) }));
+        } else if (f.kind === 'videos' || f.path.toLowerCase().endsWith('.mp4') || f.path.toLowerCase().endsWith('.webm')) {
+          area.appendChild(el('video', { controls: 'controls', style: { maxWidth: '100%', maxHeight: '300px', marginTop: '6px', borderRadius: '8px' }, src: fileUrl(f.path) }));
+        } else if (f.kind === 'audio' || /\.(mp3|wav|ogg)$/i.test(f.path)) {
+          area.appendChild(el('audio', { controls: 'controls', style: { width: '100%', marginTop: '6px' }, src: fileUrl(f.path) }));
         }
         area.appendChild(el('div', { class: 'hint', style: { marginTop: '4px' }, text: '已落盘: ' + f.path }));
       });
+    }
+    if (!r.ok && !r.error && !area.firstChild) {
+      area.appendChild(el('div', { class: 'hint', text: '请求失败，未返回错误信息，请查看原始返回数据' }));
     }
     if (r.reasoning) {
       area.appendChild(el('details', {},
@@ -615,9 +765,14 @@
     if (r.latencyMs) chips.appendChild(el('span', { class: 'chip', text: '耗时 ' + (r.latencyMs / 1000).toFixed(2) + 's' }));
     if (r.usage && r.usage.inputTokens != null) chips.appendChild(el('span', { class: 'chip', text: '输入 ' + r.usage.inputTokens + ' tok' }));
     if (r.usage && r.usage.outputTokens != null) chips.appendChild(el('span', { class: 'chip', text: '输出 ' + r.usage.outputTokens + ' tok' }));
+    if (r.status) chips.appendChild(el('span', { class: 'chip', text: '状态 ' + r.status }));
+    if (r.taskId) chips.appendChild(el('span', { class: 'chip', text: '任务 ' + r.taskId }));
     chips.appendChild(el('button', {
       class: 'chip', text: '复制结果',
-      onclick: function () { copy(text); }
+      onclick: function () {
+        var fallback = (r.files && r.files.length) ? r.files.map(function (f) { return f.path; }).join('\n') : (r.raw || '');
+        copy(text || fallback);
+      }
     }));
     $('raw-box').textContent = r.raw || '';
     if (r.chunks && r.chunks.length) renderChunks(r.chunks);
@@ -636,6 +791,9 @@
   var logStarted = null;
   var logTimer = null;
   var logWarned = false;
+  var lastEventAt = 0;
+
+  function touchRequest() { lastEventAt = Date.now(); }
 
   function stamp() {
     var d = new Date();
@@ -655,6 +813,7 @@
 
   function beginRequest(label, noWatch) {
     logStarted = Date.now();
+    lastEventAt = logStarted;
     logWarned = false;
     reqLog('=== ' + label + ' ===');
     var preview = ($('req-preview').textContent || '').split('\n')[0];
@@ -663,7 +822,7 @@
     logTimer = setInterval(function () {
       var ms = Date.now() - logStarted;
       $('req-elapsed').textContent = '已用 ' + (ms / 1000).toFixed(1) + 's';
-      if (!noWatch && ms >= 10000 && !logWarned) {
+      if (!noWatch && Date.now() - lastEventAt >= 10000 && !logWarned) {
         logWarned = true;
         reqLog('已超过 10 秒仍未返回：后端单次请求超时设为 10 秒（需重启后端生效），若仍无响应请检查网络/接口地址', 'WARN');
         $('btn-send').disabled = false;
@@ -733,8 +892,10 @@
 
     var ch = new Channel();
     ch.onmessage = function (e) {
-      var ev = e.payload;
+      // Tauri v2 的 Channel 直接回调消息体；兼容旧式 { payload } 包装
+      var ev = (e && e.payload !== undefined) ? e.payload : e;
       if (ev.type === 'chunk') {
+        touchRequest();
         state.chunks.push(ev.raw);
         if (state.chunks.length === 1) reqLog('收到首个 chunk');
         var d = $('chunks-details');
@@ -742,6 +903,7 @@
         $('chunks-summary').textContent = '原始分块数据 · ' + state.chunks.length + ' 个 chunk（生成中…）';
         $('chunks-box').textContent = state.chunks.map(function (c, i) { return '[' + (i + 1) + '] ' + c; }).join('\n');
       } else if (ev.type === 'delta') {
+        touchRequest();
         if (!gotReasoning && !answerNode.textContent && !ev.reasoning) reqLog('收到首个正文 delta');
         answerNode.textContent += ev.text || '';
         if (ev.reasoning) { gotReasoning = true; reasoningParts.push(ev.reasoning); }
@@ -796,14 +958,19 @@
     clear(timeline);
     $('video-card').style.display = '';
     $('video-task-status').textContent = '提交中…';
+    statusText('提交中…');
+    $('result-area').innerHTML = '<span class="spinner"></span> 提交视频任务中…';
+    clear($('result-chips'));
+    $('raw-box').textContent = '';
     beginRequest('视频提交 · ' + (state.model ? state.model.id : ''), true);
-    clear($('video-final'));
     var btn = $('btn-send');
     btn.disabled = true;
 
     invoke('llm_test_video_submit', {
-      providerId: args.providerId, protocolId: args.protocolId, modelId: args.modelId,
-      body: args.body, endpointPath: args.endpointPath, taskKey: taskKey, parseOverrides: null
+      args: {
+        providerId: args.providerId, protocolId: args.protocolId, modelId: args.modelId,
+        body: args.body, endpointPath: args.endpointPath, taskKey: taskKey, parseOverrides: null
+      }
     }).then(function (sub) {
       if (!sub.ok) {
         reqLog('提交失败原始返回: ' + String(sub.raw || '').slice(0, 800), 'ERR');
@@ -811,27 +978,37 @@
       }
       reqLog('任务已提交: ' + sub.taskId + '，开始轮询');
       $('video-task-status').textContent = '任务 ' + sub.taskId + ' · 轮询中…';
+      statusText('轮询中…');
+      $('result-area').textContent = '任务已提交：' + sub.taskId + '\n正在轮询任务状态…';
       $('raw-box').textContent = sub.raw || '';
       var ch = new Channel();
       ch.onmessage = function (e) {
-        var ev = e.payload;
+        var ev = (e && e.payload !== undefined) ? e.payload : e;
         if (ev.type === 'round') {
+          touchRequest();
           state.videoRounds.push(ev);
           reqLog('轮询第 ' + ev.index + ' 轮 · ' + ev.status + (ev.progress != null ? ' · ' + Math.round(ev.progress) + '%' : ''));
           renderVideoRound(ev, timeline);
           $('video-task-status').textContent = '任务 ' + sub.taskId + ' · 第 ' + ev.index + ' 轮 · ' + ev.status + (ev.progress != null ? ' (' + Math.round(ev.progress) + '%)' : '');
+          statusText('轮询中 · 第 ' + ev.index + ' 轮 · ' + ev.status);
+          $('result-area').textContent = '任务 ID：' + sub.taskId + '\n第 ' + ev.index + ' 轮：' + (ev.status || '(未解析到状态)') + (ev.progress != null ? ' · ' + Math.round(ev.progress) + '%' : '') + '\n等待任务完成…';
         } else if (ev.type === 'done') {
           endRequest();
           var r = ev.result;
           logResponse(r);
           reqLog('视频任务结束 · 共 ' + state.videoRounds.length + ' 轮轮询');
           $('video-task-status').textContent = r.ok ? '完成' : '失败';
-          renderVideoFinal(r);
+          statusText(r.ok ? '完成' : '失败', r.ok ? 'var(--text-muted)' : 'var(--error-color, #ef4444)');
+          r.taskId = sub.taskId;
+          renderResult(r);
+          if (!r.ok) toast(r.error || '视频任务失败', 'err');
           btn.disabled = false;
         } else if (ev.type === 'error') {
           endRequest();
           reqLog('视频任务失败: ' + ev.error, 'ERR');
           $('video-task-status').textContent = '失败: ' + ev.error;
+          statusText('失败', 'var(--error-color, #ef4444)');
+          $('result-area').textContent = '失败: ' + ev.error;
           timeline.appendChild(el('div', { class: 'hint', style: { color: 'var(--error-color, #ef4444)' }, text: ev.error }));
           toast(ev.error, 'err');
           btn.disabled = false;
@@ -840,14 +1017,19 @@
       var interval = parseInt((formValues.interval || '5'), 10) || 5;
       var maxRounds = parseInt((formValues.max_rounds || '60'), 10) || 60;
       return invoke('llm_test_video_poll', {
-        providerId: args.providerId, protocolId: args.protocolId, modelId: args.modelId,
-        taskId: sub.taskId, taskKey: taskKey, body: '', endpointPath: '',
-        intervalSecs: interval, maxRounds: maxRounds, parseOverrides: null, channel: ch
+        args: {
+          providerId: args.providerId, protocolId: args.protocolId, modelId: args.modelId,
+          taskId: sub.taskId, taskKey: taskKey, body: '', endpointPath: '',
+          intervalSecs: interval, maxRounds: maxRounds, parseOverrides: null
+        },
+        channel: ch
       });
     }).catch(function (e) {
       endRequest();
       reqLog('视频流程出错: ' + (e.message || e), 'ERR');
       $('video-task-status').textContent = '失败';
+      statusText('失败', 'var(--error-color, #ef4444)');
+      $('result-area').textContent = '失败: ' + (e.message || String(e));
       timeline.appendChild(el('div', { class: 'hint', style: { color: 'var(--error-color, #ef4444)' }, text: e.message || String(e) }));
       toast('视频任务出错', 'err');
       btn.disabled = false;
@@ -870,19 +1052,6 @@
     ));
     timeline.appendChild(item);
     timeline.parentElement.scrollTop = timeline.parentElement.scrollHeight;
-  }
-
-  function renderVideoFinal(r) {
-    var box = $('video-final');
-    clear(box);
-    box.appendChild(el('div', { class: 'hint', text: r.ok ? '视频已落盘' : (r.error || '任务未完成') }));
-    (r.files || []).forEach(function (f) {
-      box.appendChild(el('div', { class: 'hint', text: f.path }));
-      if (f.path.toLowerCase().endsWith('.mp4') || f.path.toLowerCase().endsWith('.webm')) {
-        box.appendChild(el('video', { controls: 'controls', style: { maxWidth: '100%', maxHeight: '240px', marginTop: '6px' }, src: fileUrl(f.path) }));
-      }
-    });
-    $('raw-box').textContent = r.raw || '';
   }
 
   // ---------- 协议编辑器 ----------
@@ -1115,15 +1284,7 @@
   function bind() {
     $('btn-add-provider').onclick = function () { openProviderEditor(); };
     $('btn-fetch-models').onclick = fetchModels;
-    $('btn-add-model').onclick = addManualModel;
-    $('manual-model-id').onkeydown = function (e) { if (e.key === 'Enter') addManualModel(); };
-    var typeSel = $('manual-model-type');
-    if (typeSel) {
-      TYPES.forEach(function (t) {
-        var op = el('option', { value: t.id, text: t.label });
-        typeSel.appendChild(op);
-      });
-    }
+    $('btn-manual-model').onclick = addManualModel;
     $('btn-send').onclick = send;
     $('btn-proto-editor').onclick = openProtocolEditor;
     $('btn-backend-log').onclick = openBackendLog;
