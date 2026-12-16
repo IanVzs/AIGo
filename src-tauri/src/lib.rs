@@ -234,6 +234,7 @@ pub fn run() {
             commands::llm_test::llm_test_open_artifact_dir,
             commands::llm_test::llm_test_read_log,
             commands::llm_test::llm_test_log_frontend,
+            commands::llm_test::llm_test_video_check,
             commands::llm_test::llm_test_open_log_dir,
             // Chat 本地智能体工具
             commands::agent::agent_get_settings,

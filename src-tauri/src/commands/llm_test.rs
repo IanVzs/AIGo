@@ -545,10 +545,7 @@ fn value_as_text(v: &Value) -> Option<String> {
 }
 
 fn pick_first(value: &Value, path: &str) -> Option<String> {
-    if path.trim().is_empty() {
-        return None;
-    }
-    jsonpath(value, path).first().and_then(value_as_text)
+    pick_all(value, path).into_iter().next()
 }
 
 fn pick_all(value: &Value, path: &str) -> Vec<String> {
@@ -860,6 +857,85 @@ fn builtin_protocols() -> Vec<ProtocolConfig> {
     );
     out.push(p);
 
+    // Wan 3.0（TopenRouter 网关）：请求/响应为 Wan 官方结构，路径为网关自有 /api/v1/...
+    let mut p = ProtocolConfig {
+        id: "topen_wan_video".into(),
+        name: "Wan 3.0 (TopenRouter)".into(),
+        builtin: true,
+        category: "video".into(),
+        endpoints: HashMap::new(),
+        parse: ParseRules {
+            models: "$.data[*].id".into(),
+            task_id: "$.output.task_id".into(),
+            status: "$.output.task_status".into(),
+            result_url: "$.output.video_url".into(),
+            status_success: "SUCCEEDED".into(),
+            status_failed: "FAILED,CANCELED,UNKNOWN".into(),
+            ..Default::default()
+        },
+    };
+    p.endpoints.insert("list".into(), ep("GET", "/v1/models", bearer()));
+    p.endpoints.insert(
+        "video".into(),
+        ep(
+            "POST",
+            "/api/v1/services/aigc/video-generation/video-synthesis",
+            bearer(),
+        ),
+    );
+    p.endpoints.insert(
+        "video_poll".into(),
+        ep("GET", "/api/v1/tasks/{task_id}", bearer()),
+    );
+    out.push(p);
+
+    // MiniMax-H3（官方 /v2 契约，TopenRouter 网关兼容）
+    let mut p = ProtocolConfig {
+        id: "minimax_h3_video".into(),
+        name: "MiniMax-H3（官方 /v2）".into(),
+        builtin: true,
+        category: "video".into(),
+        endpoints: HashMap::new(),
+        parse: ParseRules {
+            models: "$.data[*].id".into(),
+            task_id: "$.task_id".into(),
+            status: "$.task.status".into(),
+            result_url: "$.task.content.url".into(),
+            status_success: "succeeded".into(),
+            status_failed: "failed,cancelled".into(),
+            ..Default::default()
+        },
+    };
+    p.endpoints.insert("list".into(), ep("GET", "/v1/models", bearer()));
+    p.endpoints.insert("video".into(), ep("POST", "/v2/video_generation", bearer()));
+    p.endpoints.insert(
+        "video_poll".into(),
+        ep("GET", "/v2/query/video_generation/{task_id}", bearer()),
+    );
+    out.push(p);
+
+    // Kling 3.0（可灵官方原生结构，TopenRouter 网关透传；默认文生视频端点，前端按形态覆盖路径）
+    let mut p = ProtocolConfig {
+        id: "kling3_video".into(),
+        name: "Kling 3.0（官方）".into(),
+        builtin: true,
+        category: "video".into(),
+        endpoints: HashMap::new(),
+        parse: ParseRules {
+            models: "$.data[*].id".into(),
+            task_id: "$.data.id".into(),
+            status: "$.data[0].status||$.data.status".into(),
+            result_url: "$.data[0].outputs[*].url||$.data[0].outputs[0].url".into(),
+            status_success: "succeeded".into(),
+            status_failed: "failed".into(),
+            ..Default::default()
+        },
+    };
+    p.endpoints.insert("list".into(), ep("GET", "/v1/models", bearer()));
+    p.endpoints.insert("video".into(), ep("POST", "/text-to-video/kling-3.0", bearer()));
+    p.endpoints.insert("video_poll".into(), ep("GET", "/tasks?task_ids={task_id}", bearer()));
+    out.push(p);
+
     out
 }
 
@@ -887,7 +963,13 @@ fn resolve_url(base: &str, path: &str, model: &str, task_id: &str) -> String {
     if !p.starts_with('/') {
         p.insert(0, '/');
     }
-    format!("{}{}", base.trim_end_matches('/'), p)
+    let mut b = base.trim_end_matches('/').to_string();
+    // 兼容用户把 Base URL 填成 ".../v1"：接口路径是 /v2、/api、/v1beta 这类网关根路径时不再叠加 /v1
+    if b.ends_with("/v1") && (p.starts_with("/v2/") || p.starts_with("/api/") || p.starts_with("/v1beta/")) {
+        let cut = b.len() - 3;
+        b.truncate(cut);
+    }
+    format!("{}{}", b, p)
 }
 
 fn apply_headers(
@@ -2040,6 +2122,9 @@ fn extract_failure_detail(value: &Value) -> String {
         "$.data.task_status_msg",
         "$.output.message",
         "$.output.code",
+        "$.task.error.message",
+        "$.task.error.code",
+        "$.data[0].message",
         "$.message",
         "$.msg",
         "$.error.message",
@@ -2055,6 +2140,109 @@ fn extract_failure_detail(value: &Value) -> String {
         }
     }
     parts.join(" · ")
+}
+
+fn status_is_success(rules: &ParseRules, status: &str) -> bool {
+    !rules.status_success.is_empty() && status.eq_ignore_ascii_case(&rules.status_success)
+}
+
+fn status_is_failed(rules: &ParseRules, status: &str) -> bool {
+    rules
+        .status_failed
+        .split(|c| c == ',' || c == '|')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .any(|s| status.eq_ignore_ascii_case(s))
+}
+
+/// 轮询等待秒数：前 10 轮用基础间隔，之后每 10 轮 +基础间隔，最长 60 秒
+fn poll_wait_secs(base: u64, completed_round: u32) -> u64 {
+    let base = base.max(1);
+    let next = completed_round + 1;
+    let tier = ((next + 9) / 10).max(1);
+    (base * tier as u64).min(60)
+}
+
+/// 任务进入终态（成功/失败）后的统一处理：写日志、下载产物、构造 RunResult
+fn process_video_terminal(
+    provider: &TestProvider,
+    model_id: &str,
+    rules: &ParseRules,
+    request_body: &str,
+    task_id: &str,
+    status: &str,
+    progress: Option<f64>,
+    success: bool,
+    value: Option<&Value>,
+    raw: String,
+) -> RunResult {
+    let meta = build_meta(provider, model_id, "video", request_body, &raw);
+    let mut files = Vec::new();
+    let mut download_errors: Vec<String> = Vec::new();
+    let urls = value
+        .map(|v| pick_all(v, &rules.result_url))
+        .unwrap_or_default();
+    for u in &urls {
+        let r = if u.starts_with("data:") {
+            save_data_url_artifact("videos", u, &meta)
+        } else if u.starts_with("http") {
+            save_url_artifact("videos", u, &meta)
+        } else {
+            download_errors.push(format!("结果地址格式不支持: {}", truncate_chars(u, 120)));
+            continue;
+        };
+        match r {
+            Ok(f) => {
+                log(&format!("VIDEO_RESULT artifact saved: {}", f.path));
+                files.push(f);
+            }
+            Err(e) => {
+                log(&format!("VIDEO_RESULT artifact download failed: {}", e));
+                download_errors.push(e);
+            }
+        }
+    }
+    let detail = value.map(extract_failure_detail).unwrap_or_default();
+    let mut final_ok = success;
+    let mut final_err: Option<String> = None;
+    if !success && status_is_failed(rules, status) {
+        final_err = Some(if detail.is_empty() {
+            format!("任务失败: {}", status)
+        } else {
+            format!("任务失败: {} · {}", status, detail)
+        });
+    } else if success && files.is_empty() {
+        final_ok = false;
+        final_err = Some(if detail.is_empty() {
+            "任务状态成功，但未下载到视频：未按「结果 URL」规则解析到地址或下载失败（详见原始返回）".into()
+        } else {
+            format!("任务状态成功，但未下载到视频: {}", detail)
+        });
+    } else if !success {
+        final_err = Some(if detail.is_empty() {
+            format!("任务未成功: {}", status)
+        } else {
+            format!("任务未成功: {} · {}", status, detail)
+        });
+    } else if !download_errors.is_empty() {
+        final_ok = false;
+        final_err = Some(format!("视频下载失败: {}", download_errors.join("; ")));
+    }
+    log(&format!(
+        "VIDEO_RESULT done task_id={} ok={} status={} files={} error={:?}",
+        task_id, final_ok, status, files.len(), final_err
+    ));
+    RunResult {
+        ok: final_ok,
+        raw,
+        parsed: value.cloned(),
+        error: final_err,
+        status: status.to_string(),
+        progress,
+        files,
+        task_id: task_id.to_string(),
+        ..Default::default()
+    }
 }
 
 #[command]
@@ -2099,13 +2287,13 @@ pub async fn llm_test_video_poll(args: VideoPollArgs, channel: Channel<VideoStre
         let mut last_progress: Option<f64> = None;
         let mut final_result: Option<RunResult> = None;
         let mut error: Option<String> = None;
-        let interval = Duration::from_secs(args.interval_secs.max(1));
+        let base_interval = args.interval_secs.max(1);
         let max_rounds = args.max_rounds.max(1);
         let mut consecutive_errors: u32 = 0;
 
         log(&format!(
-            "VIDEO_POLL start task_id={} model={} protocol={} url={} interval={}s max_rounds={}",
-            args.task_id, args.model_id, protocol.id, url, args.interval_secs.max(1), max_rounds
+            "VIDEO_POLL start task_id={} model={} protocol={} url={} base_interval={}s(每10轮递增一次，封顶60s) max_rounds={}",
+            args.task_id, args.model_id, protocol.id, url, base_interval, max_rounds
         ));
 
         for round in 1..=max_rounds {
@@ -2136,7 +2324,9 @@ pub async fn llm_test_video_poll(args: VideoPollArgs, channel: Channel<VideoStre
                         error = Some(format!("轮询连续 3 次请求失败: {}", e));
                         break;
                     }
-                    std::thread::sleep(interval);
+                    let wait = poll_wait_secs(base_interval, round);
+                    log(&format!("VIDEO_POLL wait {}s before next round", wait));
+                    std::thread::sleep(Duration::from_secs(wait));
                     continue;
                 }
             };
@@ -2171,7 +2361,9 @@ pub async fn llm_test_video_poll(args: VideoPollArgs, channel: Channel<VideoStre
                     ));
                     break;
                 }
-                std::thread::sleep(interval);
+                let wait = poll_wait_secs(base_interval, round);
+                log(&format!("VIDEO_POLL wait {}s before next round", wait));
+                std::thread::sleep(Duration::from_secs(wait));
                 continue;
             }
             consecutive_errors = 0;
@@ -2206,78 +2398,26 @@ pub async fn llm_test_video_poll(args: VideoPollArgs, channel: Channel<VideoStre
                 progress,
             });
 
-            let success = !rules.status_success.is_empty() && status.eq_ignore_ascii_case(&rules.status_success);
-            let failed = rules
-                .status_failed
-                .split(|c| c == ',' || c == '|')
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .any(|s| status.eq_ignore_ascii_case(s));
+            let success = status_is_success(&rules, &status);
+            let failed = status_is_failed(&rules, &status);
             if success || failed {
-                let meta = build_meta(&provider, &args.model_id, "video", &args.body, &outcome.text);
-                let mut files = Vec::new();
-                let mut download_errors: Vec<String> = Vec::new();
-                let urls = value
-                    .as_ref()
-                    .map(|v| pick_all(v, &rules.result_url))
-                    .unwrap_or_default();
-                for u in &urls {
-                    let r = if u.starts_with("data:") {
-                        save_data_url_artifact("videos", u, &meta)
-                    } else if u.starts_with("http") {
-                        save_url_artifact("videos", u, &meta)
-                    } else {
-                        download_errors.push(format!("结果地址格式不支持: {}", truncate_chars(u, 120)));
-                        continue;
-                    };
-                    match r {
-                        Ok(f) => {
-                            log(&format!("VIDEO_POLL artifact saved: {}", f.path));
-                            files.push(f);
-                        }
-                        Err(e) => {
-                            log(&format!("VIDEO_POLL artifact download failed: {}", e));
-                            download_errors.push(e);
-                        }
-                    }
-                }
-                let detail = value.as_ref().map(extract_failure_detail).unwrap_or_default();
-                let mut final_ok = success;
-                let mut final_err: Option<String> = None;
-                if failed {
-                    final_err = Some(if detail.is_empty() {
-                        format!("任务失败: {}", status)
-                    } else {
-                        format!("任务失败: {} · {}", status, detail)
-                    });
-                } else if success && files.is_empty() {
-                    final_ok = false;
-                    final_err = Some(if detail.is_empty() {
-                        "任务状态成功，但未下载到视频：未按「结果 URL」规则解析到地址或下载失败（详见原始返回）".into()
-                    } else {
-                        format!("任务状态成功，但未下载到视频: {}", detail)
-                    });
-                } else if !download_errors.is_empty() {
-                    final_ok = false;
-                    final_err = Some(format!("视频下载失败: {}", download_errors.join("; ")));
-                }
-                log(&format!(
-                    "VIDEO_POLL done ok={} status={} files={} error={:?}",
-                    final_ok, status, files.len(), final_err
-                ));
-                final_result = Some(RunResult {
-                    ok: final_ok,
-                    raw: outcome.text,
-                    parsed: value,
-                    error: final_err,
-                    status,
+                final_result = Some(process_video_terminal(
+                    &provider,
+                    &args.model_id,
+                    &rules,
+                    &args.body,
+                    &args.task_id,
+                    &status,
                     progress,
-                    files,
-                    ..Default::default()
-                });
+                    success,
+                    value.as_ref(),
+                    outcome.text.clone(),
+                ));
                 break;
             }
-            std::thread::sleep(interval);
+            let wait = poll_wait_secs(base_interval, round);
+            log(&format!("VIDEO_POLL wait {}s before next round", wait));
+            std::thread::sleep(Duration::from_secs(wait));
         }
 
         {
@@ -2303,6 +2443,138 @@ pub async fn llm_test_video_poll(args: VideoPollArgs, channel: Channel<VideoStre
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+// 手动轮询：按已有 task_id 查询一次；若已到终态则继续下载落盘
+#[derive(Debug, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VideoCheckArgs {
+    pub provider_id: String,
+    pub protocol_id: String,
+    pub model_id: String,
+    pub task_id: String,
+    pub body: String,
+    pub endpoint_path: String,
+    pub parse_overrides: Option<ParseRules>,
+}
+
+impl Default for VideoCheckArgs {
+    fn default() -> Self {
+        Self {
+            provider_id: String::new(),
+            protocol_id: "chat_completions".into(),
+            model_id: String::new(),
+            task_id: String::new(),
+            body: String::new(),
+            endpoint_path: String::new(),
+            parse_overrides: None,
+        }
+    }
+}
+
+#[command]
+pub async fn llm_test_video_check(args: VideoCheckArgs) -> Result<RunResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let provider = provider_by_id(&args.provider_id)?;
+        let protocol = resolve_protocol(&args.protocol_id).ok_or("协议不存在")?;
+        let rules = merged_rules(&protocol, args.parse_overrides.clone());
+        let mut endpoint = protocol
+            .endpoints
+            .get("video_poll")
+            .or_else(|| protocol.endpoints.get("video"))
+            .cloned()
+            .unwrap_or_else(|| ep("GET", "/videos/{task_id}", bearer()));
+        if !args.endpoint_path.trim().is_empty() {
+            endpoint.path = args.endpoint_path.clone();
+        }
+        let url = resolve_url(&provider.base_url, &endpoint.path, &args.model_id, &args.task_id);
+        log(&format!(
+            "VIDEO_CHECK start task_id={} model={} protocol={} url={}",
+            args.task_id, args.model_id, protocol.id, url
+        ));
+        let body_opt = if args.body.trim().is_empty() { None } else { Some(args.body.as_str()) };
+        let outcome = match send_request(&endpoint.method, &url, &endpoint.headers, &provider.api_key, body_opt) {
+            Ok(o) => o,
+            Err(e) => {
+                log(&format!("VIDEO_CHECK transport error: {}", e));
+                return Ok(RunResult {
+                    ok: false,
+                    error: Some(e),
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    task_id: args.task_id,
+                    ..Default::default()
+                });
+            }
+        };
+        let latency = started.elapsed().as_millis() as u64;
+        if !(200..300).contains(&outcome.status) {
+            let msg = format!("HTTP {}: {}", outcome.status, truncate_chars(&outcome.text, 500));
+            log(&format!("VIDEO_CHECK failed: {}", msg));
+            return Ok(RunResult {
+                ok: false,
+                raw: outcome.text,
+                error: Some(msg),
+                latency_ms: latency,
+                task_id: args.task_id,
+                ..Default::default()
+            });
+        }
+        let raw = outcome.text.clone();
+        let value = parse_json_loose(&raw).ok();
+        let status = value.as_ref().and_then(|v| pick_first(v, &rules.status)).unwrap_or_default();
+        let progress = value
+            .as_ref()
+            .and_then(|v| pick_first(v, &rules.progress))
+            .and_then(|s| s.parse::<f64>().ok());
+        log(&format!(
+            "VIDEO_CHECK status={} progress={:?} body={}",
+            if status.is_empty() { "(未解析到状态)" } else { &status },
+            progress,
+            truncate_chars(&raw, 2000)
+        ));
+        let success = status_is_success(&rules, &status);
+        let failed = status_is_failed(&rules, &status);
+        if success || failed {
+            return Ok(process_video_terminal(
+                &provider,
+                &args.model_id,
+                &rules,
+                &args.body,
+                &args.task_id,
+                &status,
+                progress,
+                success,
+                value.as_ref(),
+                raw,
+            ));
+        }
+        if status.is_empty() {
+            if let Some(biz) = value.as_ref().and_then(extract_business_error) {
+                return Ok(RunResult {
+                    ok: false,
+                    raw,
+                    parsed: value,
+                    error: Some(format!("轮询返回业务错误: {}", biz)),
+                    latency_ms: latency,
+                    task_id: args.task_id,
+                    ..Default::default()
+                });
+            }
+        }
+        Ok(RunResult {
+            ok: true,
+            raw,
+            parsed: value,
+            status,
+            progress,
+            latency_ms: latency,
+            task_id: args.task_id,
+            ..Default::default()
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ============================================================

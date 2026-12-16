@@ -320,6 +320,15 @@
   // 协议切换与流式只对文本类型有意义，其它类型隐藏
   function updateTypeVisibility() {
     var isText = state.type === 'text';
+    // 离开视频类型时清掉 Kling 自动写入的路径覆盖，避免影响其他类型的请求地址
+    if (state.type !== 'video' && state._klingAutoPath) {
+      var rp = $('req-path');
+      if (rp && /^\/(text-to-video|image-to-video|omni-video|motion-control)\/kling-/.test(rp.value.trim())) {
+        rp.value = '';
+        state._klingAutoPath = false;
+        updateRequestPreview();
+      }
+    }
     // 协议栏对所有类型可见：按当前模型类型筛选出适用协议（文本/视频/图像…）
     $('proto-row').style.display = '';
     $('stream-label').style.display = isText ? '' : 'none';
@@ -397,7 +406,7 @@
         class: 'btn sm' + (p.id === state.protocolId ? ' on' : ''),
         title: p.name + (p.builtin ? '' : '（自定义）'),
         onclick: function () {
-          state.protocolId = p.id; renderProtocolTabs(); regenerateBody();
+          state.protocolId = p.id; renderProtocolTabs(); updateVideoProtocolFields(); regenerateBody();
         }
       }, p.name));
     });
@@ -439,12 +448,23 @@
     ],
     video: [
       { key: 'prompt', label: 'Prompt', type: 'textarea', rows: 3, value: '镜头缓缓推近雨夜的城市天际线' },
+      {
+        key: 'kling_mode', label: 'Kling 接口形态', type: 'select', value: 'text-to-video/kling-3.0',
+        options: [
+          { value: 'text-to-video/kling-3.0', label: '文生视频 · kling-3.0（/text-to-video/kling-3.0）' },
+          { value: 'image-to-video/kling-3.0', label: '图生视频 · kling-3.0（/image-to-video/kling-3.0）' },
+          { value: 'text-to-video/kling-3.0-turbo', label: '文生视频 · kling-3.0-turbo（/text-to-video/kling-3.0-turbo）' },
+          { value: 'image-to-video/kling-3.0-turbo', label: '图生视频 · kling-3.0-turbo（/image-to-video/kling-3.0-turbo）' },
+          { value: 'omni-video/kling-3.0-omni', label: 'Omni 视频 · kling-3.0-omni（/omni-video/kling-3.0-omni）' },
+          { value: 'motion-control/kling-3.0', label: '动作控制 · kling-3.0（/motion-control/kling-3.0）' }
+        ]
+      },
       { key: 'reference_images', label: '参考素材 URL（每行一个，留空=不传 media）', type: 'textarea', rows: 4, value: '' },
-      { key: 'resolution', label: '分辨率（480P / 720P / 1080P）', type: 'text', value: '480P' },
+      { key: 'resolution', label: '分辨率', type: 'text', value: '480P' },
       { key: 'ratio', label: '宽高比（16:9 / 9:16 / adaptive …）', type: 'text', value: '16:9' },
       { key: 'duration', label: '时长（秒，整数）', type: 'text', value: '3' },
-      { key: 'interval', label: '轮询间隔（秒）', type: 'text', value: '10' },
-      { key: 'max_rounds', label: '最大轮询次数', type: 'text', value: '60' }
+      { key: 'interval', label: '基础轮询间隔（秒；每 10 轮递增一次，封顶 60 秒）', type: 'text', value: '10' },
+      { key: 'max_rounds', label: '最大轮询次数', type: 'text', value: '120' }
     ],
     audio: [
       { key: 'text', label: '文本 / 转写内容', type: 'textarea', rows: 3, value: '你好，欢迎使用语音合成。' },
@@ -475,7 +495,14 @@
         (d.options || []).forEach(function (op) {
           input.appendChild(el('option', { value: op.value, text: op.label }));
         });
-        input.addEventListener('change', function () { formValues[d.key] = input.value; regenerateBody(); });
+        input.addEventListener('change', function () {
+          formValues[d.key] = input.value;
+          if (d.key === 'kling_mode') {
+            var rp = $('req-path');
+            if (rp) { rp.value = '/' + input.value; state._klingAutoPath = true; }
+          }
+          regenerateBody();
+        });
       } else {
         input = el('input', { type: 'text', 'data-key': d.key });
       }
@@ -486,11 +513,141 @@
       formValues[d.key] = d.value;
       field.appendChild(input);
       if (d.key === 'reference_images') {
-        input.placeholder = '每行一个 URL；留空 = 不传 media\n不写 ---：全部是参考图（reference_image）\n写一条 ---：前段=首帧，后段=参考图（例：url1 / --- / url2；url1 / --- 仅首帧；--- / url2 仅尾帧）\n写两条 ---：三段依次是 首帧 / 参考图 / 尾帧（首尾帧仅适用于图片）\n视频/音频素材可写「类型 URL」（如 reference_video https://x.com/a.mp4），或按 .mp4/.mp3 等扩展名自动识别';
+        input.placeholder = BASE_MEDIA_PLACEHOLDER;
       }
       box.appendChild(field);
     });
+    updateVideoProtocolFields();
     regenerateBody();
+  }
+
+  var BASE_MEDIA_PLACEHOLDER = '每行一个 URL；留空 = 不传 media\n不写 ---：全部是参考图（reference_image）\n写一条 ---：前段=首帧，后段=参考图（例：url1 / --- / url2；url1 / --- 仅首帧；--- / url2 仅尾帧）\n写两条 ---：三段依次是 首帧 / 参考图 / 尾帧（首尾帧仅适用于图片）\n视频/音频素材可写「类型 URL」（如 reference_video https://x.com/a.mp4），或按 .mp4/.mp3 等扩展名自动识别';
+
+  // 各视频协议自带的参数约束（写入 placeholder / title）
+  var VIDEO_PROTOCOL_HINTS = {
+    minimax_h3_video: {
+      prompt: 'MiniMax-H3：content 至少 1 个非空 text；首尾帧与参考素材互斥',
+      resolution: '必填，仅 768P / 2K',
+      ratio: '可选：adaptive / 21:9 / 16:9 / 4:3 / 1:1 / 3:4 / 9:16',
+      duration: '必填，4–15 秒整数（不支持 -1）',
+      media: 'MiniMax-H3：图片 role=first_frame / last_frame / reference_image；视频 reference_video；音频 reference_audio；首尾帧与参考素材互斥'
+    },
+    topen_wan_video: {
+      prompt: 'Wan 3.0：model 为 wan3.0-video / wan3.0-video-prime；prompt 与 media 至少一个；prompt ≤ 20000 字符',
+      resolution: '480P / 720P / 1080P（缺省 1080P）',
+      ratio: 'adaptive / 21:9 / 16:9 / 4:3 / 1:1 / 3:4 / 9:16',
+      duration: '2–30 秒整数，或 -1（智能时长）；有视频输入时输入总时长 + 输出 ≤ 30 秒',
+      media: 'media.type：first_frame / last_frame / reference_image / reference_video / reference_audio / file / link；首尾帧与参考素材互斥；参考图 ≤ 10 张，参考视频/音频各 ≤ 5 段'
+    },
+    wan_video: {
+      prompt: 'model：wan3.0-video / wan3.0-video-prime / happywan / happywan-prime；prompt 与 media 至少一个；wan3.0 ≤ 20000 字符，happywan ≤ 25000 字符',
+      resolution: '480P / 720P / 1080P（缺省 1080P）',
+      ratio: 'adaptive / 21:9 / 16:9 / 4:3 / 1:1 / 3:4 / 9:16',
+      duration: 'wan3.0：2–30 秒整数或 -1；happywan：2–45 秒整数（缺省 -1）；有视频输入时输入总时长 + 输出 ≤ 30/45 秒；happywan 编辑任务 duration 必须 -1、ratio 必须 adaptive',
+      media: 'media.type：first_frame / last_frame / reference_image / reference_video / reference_audio / file / link；首尾帧与参考素材互斥；file 与 link 互斥（仅 wan3.0）；happywan 参考图 ≤ 50 张'
+    },
+    tokenpony_video: {
+      prompt: '按模型限制：happyhorse-1.0-* ≤ 2500 字符；wan3.0-video ≤ 20000 字符',
+      resolution: 'happyhorse：720P / 1080P；seedance / wan3.0：480P / 720P / 1080P；MiniMax-H3：768P / 2K',
+      ratio: '按模型枚举：常见 16:9 / 9:16 / 1:1 / 4:3 / 3:4 / adaptive 等',
+      duration: 'happyhorse 3–15 秒；seedance 4–15 / 4–30 秒（按模型）；wan3.0 2–30 秒或 -1',
+      media: 'happyhorse：r2v 用 reference_image（1–9 张）；i2v 用 first_frame；video-edit 必须带 reference_video（可加 reference_image）；首尾帧与参考素材互斥'
+    },
+    kling3_video: {
+      prompt: 'Kling 3.0：文生视频必填顶层 prompt；图生视频/Omni/动作控制的 prompt 放进 contents（type=prompt）；首尾帧与参考项互斥',
+      resolution: '720p / 1080p / 4k（Turbo 与动作控制不支持 4k）',
+      ratio: '写入 settings.aspect_ratio：16:9 / 9:16 / 1:1',
+      duration: '3–15 秒整数，缺省 5',
+      media: 'Kling 3.0：图生视频支持 first_frame（Turbo 仅首帧）/ last_frame（3.0）；Omni 支持 first_frame / last_frame / refer_image / feature_video / base_video；动作控制支持 image / video。例：reference_image URL 按单图首帧处理，reference_video URL 按参考视频处理'
+    }
+  };
+
+  // 按当前视频协议更新各字段的提示、placeholder 与默认值
+  function updateVideoProtocolFields() {
+    if (state.type !== 'video') return;
+    var box = $('form-fields');
+    var hints = VIDEO_PROTOCOL_HINTS[state.protocolId] || {};
+    var resField = box.querySelector('[data-field="resolution"]');
+    var durField = box.querySelector('[data-field="duration"]');
+    var ratioField = box.querySelector('[data-field="ratio"]');
+    var promptField = box.querySelector('[data-field="prompt"]');
+    var mediaField = box.querySelector('[data-field="reference_images"]');
+    function setHint(field, key, labelText, defaultPlaceholder) {
+      if (!field) return;
+      var input = field.querySelector('input, textarea, select');
+      var label = field.querySelector('label');
+      if (input) {
+        var ph = hints[key] || defaultPlaceholder || '';
+        input.placeholder = ph;
+        if (hints[key]) input.title = hints[key];
+      }
+      if (label && labelText) label.textContent = labelText;
+    }
+    var isMini = state.protocolId === 'minimax_h3_video';
+    var isKling = state.protocolId === 'kling3_video';
+    var klingField = box.querySelector('[data-field="kling_mode"]');
+    var reqPath = $('req-path');
+    if (isKling) {
+      if (klingField) klingField.style.display = '';
+      if (reqPath && (!reqPath.value.trim() || state._klingAutoPath)) {
+        var mode = formValues.kling_mode || 'text-to-video/kling-3.0';
+        reqPath.value = '/' + mode;
+        state._klingAutoPath = true;
+      }
+    } else {
+      if (klingField) klingField.style.display = 'none';
+      if (state._klingAutoPath && reqPath && /^\/(text-to-video|image-to-video|omni-video|motion-control)\/kling-/.test(reqPath.value.trim())) {
+        reqPath.value = '';
+        state._klingAutoPath = false;
+      }
+    }
+    var resLabelText = isMini ? '分辨率（MiniMax：768P / 2K）'
+      : (isKling ? '分辨率（Kling：720p / 1080p / 4k，Turbo/动作控制不支持 4k）'
+        : (state.protocolId === 'tokenpony_video' ? '分辨率（按模型：720P/1080P 或 480P/720P/1080P）' : '分辨率（480P / 720P / 1080P）'));
+    var durLabelText = isMini ? '时长（秒，MiniMax：4–15 整数）' : (isKling ? '时长（秒，Kling：3–15 整数）' : '时长（秒，整数）');
+    var ratioLabelText = isKling ? '宽高比（Kling：16:9 / 9:16 / 1:1）' : '宽高比';
+    setHint(resField, 'resolution', resLabelText, '480P / 720P / 1080P');
+    setHint(durField, 'duration', durLabelText, '如 5；部分模型支持 -1（智能时长）');
+    setHint(ratioField, 'ratio', ratioLabelText, '如 16:9 / 9:16 / adaptive');
+    setHint(promptField, 'prompt', 'Prompt', '视频内容描述 / 编辑指令');
+    if (mediaField) {
+      var mi = mediaField.querySelector('textarea');
+      if (mi) {
+        mi.placeholder = BASE_MEDIA_PLACEHOLDER + (hints.media ? '\n' + hints.media : '');
+        if (hints.media) mi.title = hints.media;
+      }
+    }
+    if (!resField) return;
+    var resInput = resField.querySelector('input');
+    if (!resInput) return;
+    if (isMini) {
+      if (['768P', '2K'].indexOf(resInput.value.trim()) === -1) {
+        resInput.value = '768P';
+        formValues.resolution = '768P';
+      }
+      if (durField) {
+        var durInput = durField.querySelector('input');
+        var n = parseInt(formValues.duration, 10);
+        if (durInput && (isNaN(n) || n < 4 || n > 15)) {
+          durInput.value = '6';
+          formValues.duration = '6';
+        }
+      }
+    } else if (isKling) {
+      var low = resInput.value.trim().toLowerCase();
+      if (['720p', '1080p', '4k'].indexOf(low) === -1) low = '720p';
+      resInput.value = low;
+      formValues.resolution = low;
+    } else {
+      var curRes = resInput.value.trim();
+      if (['768P', '2K'].indexOf(curRes) !== -1) {
+        resInput.value = '720P';
+        formValues.resolution = '720P';
+      } else if (['720p', '1080p', '4k'].indexOf(curRes) !== -1) {
+        resInput.value = curRes === '720p' ? '720P' : '1080P';
+        formValues.resolution = resInput.value;
+      }
+    }
   }
 
   // 协议对应的首帧/尾帧 type 名称（参考图统一为 reference_image）
@@ -525,7 +682,7 @@
       }
     });
     var out = [];
-    var EXPLICIT_TYPES = ['reference_image', 'reference_video', 'reference_audio', 'first_frame', 'last_frame', 'first_image', 'last_image', 'file', 'link'];
+    var EXPLICIT_TYPES = ['reference_image', 'reference_video', 'reference_audio', 'first_frame', 'last_frame', 'first_image', 'last_image', 'file', 'link', 'refer_image', 'feature_video', 'base_video', 'image', 'video', 'element'];
     function push(list, defaultType) {
       list.forEach(function (raw) {
         var type = defaultType;
@@ -604,7 +761,7 @@
       var dur = parseInt(v.duration, 10);
       if (isNaN(dur)) dur = 5;
       var media = parseMediaEntries(protoId);
-      if (protoId === 'wan_video') {
+      if (protoId === 'wan_video' || protoId === 'topen_wan_video') {
         obj = {
           model: modelId,
           input: { prompt: v.prompt || '' },
@@ -616,6 +773,60 @@
           }
         };
         if (media.length) obj.input.media = media;
+      } else if (protoId === 'minimax_h3_video') {
+        // MiniMax 官方 /v2 契约：content 数组，文本 + 带 role 的媒体项
+        var mmContent = [{ type: 'text', text: v.prompt || '' }];
+        media.forEach(function (m) {
+          if (m.type === 'reference_video') {
+            mmContent.push({ type: 'video_url', role: 'reference_video', video_url: { url: m.url } });
+          } else if (m.type === 'reference_audio') {
+            mmContent.push({ type: 'audio_url', role: 'reference_audio', audio_url: { url: m.url } });
+          } else if (m.type === 'reference_image' || m.type === 'first_frame' || m.type === 'last_frame' || m.type === 'first_image' || m.type === 'last_image') {
+            var role = m.type === 'first_image' ? 'first_frame' : (m.type === 'last_image' ? 'last_frame' : m.type);
+            mmContent.push({ type: 'image_url', role: role, image_url: { url: m.url } });
+          }
+        });
+        // 按用户输入原样透传（不做静默修正）；仅在为空/非法时用协议默认值
+        var mmDur = isNaN(dur) ? 6 : dur;
+        var mmRes = String(v.resolution || '').trim() || '768P';
+        obj = { model: modelId, duration: mmDur, resolution: mmRes, content: mmContent };
+        if (v.ratio) obj.ratio = v.ratio;
+      } else if (protoId === 'kling3_video') {
+        // Kling 3.0 官方结构：文生视频用顶层 prompt；图生视频/Omni/动作控制用 contents 数组
+        var kmode = v.kling_mode || 'text-to-video/kling-3.0';
+        var ksettings = {
+          resolution: String(v.resolution || '720p').toLowerCase(),
+          duration: dur,
+          aspect_ratio: v.ratio || '16:9'
+        };
+        if (/^text-to-video\//.test(kmode)) {
+          obj = { prompt: v.prompt || '', settings: ksettings };
+        } else {
+          var kcontents = [{ type: 'prompt', text: v.prompt || '' }];
+          var isOmni = kmode.indexOf('omni-video/') === 0;
+          var isMotion = kmode.indexOf('motion-control/') === 0;
+          var isTurbo = kmode.indexOf('-turbo') !== -1;
+          media.forEach(function (m) {
+            var kt = null;
+            if (isMotion) {
+              if (['image', 'video', 'element'].indexOf(m.type) !== -1) kt = m.type;
+              else if (m.type === 'reference_image' || m.type === 'first_frame' || m.type === 'first_image') kt = 'image';
+              else if (m.type === 'reference_video') kt = 'video';
+            } else if (isOmni) {
+              if (['first_frame', 'last_frame', 'refer_image', 'feature_video', 'base_video', 'element'].indexOf(m.type) !== -1) kt = m.type;
+              else if (m.type === 'first_image') kt = 'first_frame';
+              else if (m.type === 'last_image') kt = 'last_frame';
+              else if (m.type === 'reference_image') kt = 'refer_image';
+              else if (m.type === 'reference_video') kt = 'base_video';
+            } else {
+              if (m.type === 'element') kt = 'element';
+              else if (m.type === 'reference_image' || m.type === 'first_frame' || m.type === 'first_image') kt = 'first_frame';
+              else if (!isTurbo && (m.type === 'last_frame' || m.type === 'last_image')) kt = 'last_frame';
+            }
+            if (kt) kcontents.push({ type: kt, url: m.url });
+          });
+          obj = { contents: kcontents, settings: ksettings };
+        }
       } else if (protoId === 'tokenpony_video') {
         obj = {
           model: modelId,
@@ -958,6 +1169,7 @@
     clear(timeline);
     $('video-card').style.display = '';
     $('video-task-status').textContent = '提交中…';
+    $('btn-video-manual').disabled = true;
     statusText('提交中…');
     $('result-area').innerHTML = '<span class="spinner"></span> 提交视频任务中…';
     clear($('result-chips'));
@@ -978,6 +1190,10 @@
       }
       reqLog('任务已提交: ' + sub.taskId + '，开始轮询');
       $('video-task-status').textContent = '任务 ' + sub.taskId + ' · 轮询中…';
+      state.videoTask = {
+        providerId: args.providerId, protocolId: args.protocolId, modelId: args.modelId, taskId: sub.taskId
+      };
+      $('btn-video-manual').disabled = false;
       statusText('轮询中…');
       $('result-area').textContent = '任务已提交：' + sub.taskId + '\n正在轮询任务状态…';
       $('raw-box').textContent = sub.raw || '';
@@ -1003,15 +1219,18 @@
           renderResult(r);
           if (!r.ok) toast(r.error || '视频任务失败', 'err');
           btn.disabled = false;
+          $('btn-video-manual').disabled = true;
         } else if (ev.type === 'error') {
           endRequest();
           reqLog('视频任务失败: ' + ev.error, 'ERR');
           $('video-task-status').textContent = '失败: ' + ev.error;
           statusText('失败', 'var(--error-color, #ef4444)');
-          $('result-area').textContent = '失败: ' + ev.error;
+          var unfinished = /仍未完成/.test(ev.error || '');
+          $('result-area').textContent = '失败: ' + ev.error + (unfinished ? '\n\n可点击下方「手动轮询」再查一次（使用同一 task_id，不会重复提交或重复计费）；若任务已完成会自动下载并展示视频。' : '');
           timeline.appendChild(el('div', { class: 'hint', style: { color: 'var(--error-color, #ef4444)' }, text: ev.error }));
           toast(ev.error, 'err');
           btn.disabled = false;
+          $('btn-video-manual').disabled = !state.videoTask;
         }
       };
       var interval = parseInt((formValues.interval || '5'), 10) || 5;
@@ -1032,6 +1251,64 @@
       $('result-area').textContent = '失败: ' + (e.message || String(e));
       timeline.appendChild(el('div', { class: 'hint', style: { color: 'var(--error-color, #ef4444)' }, text: e.message || String(e) }));
       toast('视频任务出错', 'err');
+      btn.disabled = false;
+    });
+  }
+
+  function manualVideoPoll() {
+    var vt = state.videoTask;
+    if (!vt) {
+      // 页面刷新/重启后没有上次任务上下文时，允许直接输入 task_id 查询
+      var tid = window.prompt('输入要查询的任务 ID（使用当前供应商 / 协议 / 模型）');
+      if (!tid || !tid.trim()) return;
+      if (!provider() || !protocol()) return toast('请先选择供应商和协议', 'err');
+      vt = state.videoTask = {
+        providerId: state.providerId, protocolId: state.protocolId,
+        modelId: state.model ? state.model.id : '', taskId: tid.trim()
+      };
+    }
+    var btn = $('btn-video-manual');
+    btn.disabled = true;
+    statusText('手动轮询中…');
+    reqLog('=== 手动轮询 · ' + vt.taskId + ' ===');
+    invoke('llm_test_video_check', {
+      args: {
+        providerId: vt.providerId, protocolId: vt.protocolId, modelId: vt.modelId,
+        taskId: vt.taskId, body: '', endpointPath: '', parseOverrides: null
+      }
+    }).then(function (r) {
+      logResponse(r);
+      if (r.raw) $('raw-box').textContent = r.raw;
+      var proto = state.protocols.find(function (p) { return p.id === vt.protocolId; });
+      var rules = (proto && proto.parse) || {};
+      var st = r.status || '';
+      var success = !!rules.status_success && st.toLowerCase() === String(rules.status_success).toLowerCase();
+      var failedVals = String(rules.status_failed || '').split(/[,|]/).map(function (s) { return s.trim(); }).filter(Boolean);
+      var failed = failedVals.some(function (v) { return v.toLowerCase() === st.toLowerCase(); });
+      if (success || failed) {
+        $('video-task-status').textContent = '任务 ' + vt.taskId + ' · ' + st;
+        r.taskId = vt.taskId;
+        renderResult(r);
+        statusText(r.ok ? '完成' : '失败', r.ok ? 'var(--text-muted)' : 'var(--error-color, #ef4444)');
+        if (!r.ok) toast(r.error || '视频任务失败', 'err');
+        reqLog('手动轮询结束: ' + st + (r.files && r.files.length ? ' · 已下载 ' + r.files.length + ' 个文件' : ''), r.ok ? '' : 'ERR');
+        btn.disabled = (r.files && r.files.length) || !r.ok;
+      } else if (!r.ok) {
+        statusText('失败', 'var(--error-color, #ef4444)');
+        $('result-area').textContent = '手动轮询失败: ' + (r.error || '未知错误');
+        reqLog('手动轮询失败: ' + (r.error || ''), 'ERR');
+        btn.disabled = false;
+      } else {
+        statusText('轮询中 · ' + (st || '未知状态'));
+        $('video-task-status').textContent = '任务 ' + vt.taskId + ' · ' + (st || '未知状态');
+        $('result-area').textContent = '任务 ID：' + vt.taskId + '\n当前状态：' + (st || '(未解析到状态)') + (r.progress != null ? ' · ' + Math.round(r.progress) + '%' : '') + '\n任务尚未完成，可稍后再次点击「手动轮询」';
+        reqLog('手动轮询: 状态 ' + (st || '未知'));
+        btn.disabled = false;
+      }
+    }).catch(function (e) {
+      reqLog('手动轮询出错: ' + (e.message || e), 'ERR');
+      statusText('失败', 'var(--error-color, #ef4444)');
+      $('result-area').textContent = '手动轮询出错: ' + (e.message || e);
       btn.disabled = false;
     });
   }
@@ -1301,6 +1578,10 @@
       invoke('llm_test_video_cancel', { taskKey: state.videoTaskKey }).then(function () {
         toast('已请求停止轮询'); $('video-task-status').textContent = '正在停止…';
       }).catch(function (e) { toast(e.message || String(e), 'err'); });
+    };
+    $('btn-video-manual').onclick = function () {
+      if (!state.videoTask && state.type !== 'video') return toast('手动轮询仅用于视频任务', 'err');
+      manualVideoPoll();
     };
     $('btn-export-video').onclick = function () {
       var text = JSON.stringify(state.videoRounds, null, 2);
