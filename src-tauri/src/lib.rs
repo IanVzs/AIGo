@@ -6,6 +6,7 @@ pub mod probe_scheduler;
 pub mod utils;
 
 use commands::init_config;
+use tauri::Manager;
 
 /// Removes the appmenu GTK module from GTK_MODULES before GTK initializes.
 ///
@@ -148,6 +149,21 @@ pub fn run() {
     crate::ai::init_ai();
 
     tauri::Builder::default()
+        .setup(|app| {
+            // 允许 Webview 通过 asset:// 读取本地产物（结果区视频/图片/音频预览）
+            // 只在启动时授权一次；数据目录可能在配置中自定义，故动态加入实际路径。
+            let scope = app.asset_protocol_scope();
+            let roots = [
+                commands::config::get_data_dir(),
+                commands::llm_test::artifact_root(),
+            ];
+            for root in roots.iter() {
+                if let Err(e) = scope.allow_directory(root, true) {
+                    eprintln!("[asset-protocol] 授权目录失败 {}: {}", root.display(), e);
+                }
+            }
+            Ok(())
+        })
         .manage(commands::DshState::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())

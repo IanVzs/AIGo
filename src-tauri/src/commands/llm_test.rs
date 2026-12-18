@@ -424,7 +424,7 @@ fn load_artifact_config() -> ArtifactConfig {
     read_json_or_default::<ArtifactConfig>(CONFIG_FILE)
 }
 
-fn artifact_root() -> PathBuf {
+pub fn artifact_root() -> PathBuf {
     let cfg = load_artifact_config();
     if cfg.artifact_dir.trim().is_empty() {
         get_data_dir().join("llm_test_artifacts")
@@ -825,7 +825,8 @@ fn builtin_protocols() -> Vec<ProtocolConfig> {
     p.endpoints.insert("video_poll".into(), ep("GET", "/aigc/tasks/{task_id}", bearer()));
     out.push(p);
 
-    // Wan 官方协议（阿里百炼 DashScope 兼容：/videos/dashscope/...）
+    // Wan 官方协议（DashScope 原生路径 /api/v1/...，兼容 TopenRouter 等网关）
+    // 小马算力的 DashScope 兼容挂载用「请求路径覆盖 + 轮询路径覆盖」接入，不再单独设协议
     let mut p = ProtocolConfig {
         id: "wan_video".into(),
         name: "Wan 官方 (DashScope)".into(),
@@ -843,44 +844,14 @@ fn builtin_protocols() -> Vec<ProtocolConfig> {
         },
     };
     p.endpoints.insert("list".into(), ep("GET", "/models", bearer()));
-    p.endpoints.insert(
-        "video".into(),
-        ep(
-            "POST",
-            "/videos/dashscope/api/v1/services/aigc/video-generation/video-synthesis",
-            bearer(),
-        ),
-    );
-    p.endpoints.insert(
-        "video_poll".into(),
-        ep("GET", "/videos/dashscope/api/v1/tasks/{task_id}", bearer()),
-    );
-    out.push(p);
-
-    // Wan 3.0（TopenRouter 网关）：请求/响应为 Wan 官方结构，路径为网关自有 /api/v1/...
-    let mut p = ProtocolConfig {
-        id: "topen_wan_video".into(),
-        name: "Wan 3.0 (TopenRouter)".into(),
-        builtin: true,
-        category: "video".into(),
-        endpoints: HashMap::new(),
-        parse: ParseRules {
-            models: "$.data[*].id".into(),
-            task_id: "$.output.task_id".into(),
-            status: "$.output.task_status".into(),
-            result_url: "$.output.video_url".into(),
-            status_success: "SUCCEEDED".into(),
-            status_failed: "FAILED,CANCELED,UNKNOWN".into(),
-            ..Default::default()
-        },
-    };
-    p.endpoints.insert("list".into(), ep("GET", "/v1/models", bearer()));
+    let mut wan_create_headers = bearer();
+    wan_create_headers.push(["X-DashScope-Async".into(), "enable".into()]);
     p.endpoints.insert(
         "video".into(),
         ep(
             "POST",
             "/api/v1/services/aigc/video-generation/video-synthesis",
-            bearer(),
+            wan_create_headers,
         ),
     );
     p.endpoints.insert(
@@ -936,6 +907,53 @@ fn builtin_protocols() -> Vec<ProtocolConfig> {
     p.endpoints.insert("video_poll".into(), ep("GET", "/tasks?task_ids={task_id}", bearer()));
     out.push(p);
 
+    // Sand AI 原生协议（magi-2 模型真实来源，https://api.sandai.cn）
+    // POST /v2/generations 创建（202 + Location），GET /v2/generations/{id} 轮询
+    // parts 数组（text + reference_image/video/audio，素材用 assetId 或 url），结果 output.videoUrl
+    let mut p = ProtocolConfig {
+        id: "sand_video".into(),
+        name: "Sand AI (magi-2 原生)".into(),
+        builtin: true,
+        category: "video".into(),
+        endpoints: HashMap::new(),
+        parse: ParseRules {
+            models: "$.data[*].id".into(),
+            task_id: "$.id".into(),
+            status: "$.status".into(),
+            result_url: "$.output.videoUrl".into(),
+            status_success: "succeeded".into(),
+            status_failed: "failed,canceled".into(),
+            ..Default::default()
+        },
+    };
+    p.endpoints.insert("list".into(), ep("GET", "/v2/models", bearer()));
+    p.endpoints.insert("video".into(), ep("POST", "/v2/generations", bearer()));
+    p.endpoints.insert("video_poll".into(), ep("GET", "/v2/generations/{task_id}", bearer()));
+    out.push(p);
+
+    // 火山方舟 (Ark) contents/generations/tasks 兼容协议
+    // 方舟官方、tokenpony 挂载的 magi-2 等多家都用这一套结构；Base 填到 .../api/v3 即可。
+    let mut p = ProtocolConfig {
+        id: "ark_video".into(),
+        name: "火山方舟 (Ark)".into(),
+        builtin: true,
+        category: "video".into(),
+        endpoints: HashMap::new(),
+        parse: ParseRules {
+            models: "$.data[*].id".into(),
+            task_id: "$.id".into(),
+            status: "$.status".into(),
+            result_url: "$.content.video_url".into(),
+            status_success: "succeeded".into(),
+            status_failed: "failed,cancelled,expired".into(),
+            ..Default::default()
+        },
+    };
+    p.endpoints.insert("list".into(), ep("GET", "/models", bearer()));
+    p.endpoints.insert("video".into(), ep("POST", "/contents/generations/tasks", bearer()));
+    p.endpoints.insert("video_poll".into(), ep("GET", "/contents/generations/tasks/{task_id}", bearer()));
+    out.push(p);
+
     out
 }
 
@@ -958,14 +976,36 @@ static HTTP: Lazy<Client> = Lazy::new(|| {
         .expect("failed to build llm-test http client")
 });
 
+/// 产物下载专用客户端：视频动辄数 MB~数十 MB，不能用 API 的 10 秒超时，
+/// 否则大文件会被中途掐断，表现为 "error decoding response body"。
+/// 禁用压缩解码，避免少数 CDN 的畸形 Content-Encoding 导致解码失败。
+static DOWNLOAD_HTTP: Lazy<Client> = Lazy::new(|| {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::ACCEPT_ENCODING,
+        reqwest::header::HeaderValue::from_static("identity"),
+    );
+    Client::builder()
+        .user_agent("aigo-llm-test/1.0")
+        .timeout(Duration::from_secs(300))
+        .connect_timeout(Duration::from_secs(30))
+        .default_headers(headers)
+        .build()
+        .expect("failed to build artifact download http client")
+});
+
 fn resolve_url(base: &str, path: &str, model: &str, task_id: &str) -> String {
     let mut p = path.replace("{model}", model).replace("{task_id}", task_id);
     if !p.starts_with('/') {
         p.insert(0, '/');
     }
     let mut b = base.trim_end_matches('/').to_string();
-    // 兼容用户把 Base URL 填成 ".../v1"：接口路径是 /v2、/api、/v1beta 这类网关根路径时不再叠加 /v1
-    if b.ends_with("/v1") && (p.starts_with("/v2/") || p.starts_with("/api/") || p.starts_with("/v1beta/")) {
+    // 兼容 Base URL 写法：DashScope 的 Base 可能填成 .../api/v1，此时路径 /api/v1/... 不再重复拼接
+    if b.ends_with("/api/v1") && p.starts_with("/api/v1/") {
+        let cut = b.len() - 7;
+        b.truncate(cut);
+    } else if b.ends_with("/v1") && (p.starts_with("/v2/") || p.starts_with("/api/") || p.starts_with("/v1beta/")) {
+        // 兼容把 Base 填成 .../v1：接口路径是 /v2、/api、/v1beta 这类网关根路径时不再叠加 /v1
         let cut = b.len() - 3;
         b.truncate(cut);
     }
@@ -1171,7 +1211,8 @@ fn save_data_url_artifact(kind: &str, data_url: &str, meta: &Value) -> Result<Sa
 
 fn save_url_artifact(kind: &str, url: &str, meta: &Value) -> Result<SavedFile, String> {
     log(&format!("DOWNLOAD start {} ({})", truncate_chars(url, 200), kind));
-    let resp = match HTTP.get(url).send() {
+    let dl_started = Instant::now();
+    let resp = match DOWNLOAD_HTTP.get(url).send() {
         Ok(r) => r,
         Err(e) => {
             let msg = format!("下载产物失败: {}", e);
@@ -1203,7 +1244,13 @@ fn save_url_artifact(kind: &str, url: &str, meta: &Value) -> Result<SavedFile, S
         log(&format!("DOWNLOAD error: {}", msg));
         return Err(msg);
     }
-    log(&format!("DOWNLOAD ok HTTP {} ct={} {} bytes", status, ct, bytes.len()));
+    log(&format!(
+        "DOWNLOAD ok HTTP {} ct={} {} bytes in {}ms",
+        status,
+        ct,
+        bytes.len(),
+        dl_started.elapsed().as_millis()
+    ));
     let ext = ext_from_content_type(&ct, "bin");
     save_bytes_artifact(kind, bytes, &ext, meta)
 }
@@ -1507,9 +1554,29 @@ pub async fn llm_test_fetch_models(provider_id: String, protocol_id: String) -> 
         let protocol = resolve_protocol(&protocol_id).ok_or("协议不存在")?;
         let endpoint = protocol.endpoints.get("list").cloned().ok_or("该协议不支持拉取模型")?;
         let url = resolve_url(&provider.base_url, &endpoint.path, "", "");
-        let outcome = send_request(&endpoint.method, &url, &endpoint.headers, &provider.api_key, None)?;
+        log(&format!(
+            "FETCH_MODELS start provider={} protocol={} url={}",
+            provider.name, protocol.id, url
+        ));
+        let outcome = match send_request(&endpoint.method, &url, &endpoint.headers, &provider.api_key, None) {
+            Ok(o) => o,
+            Err(e) => {
+                log(&format!("FETCH_MODELS transport error: {}", e));
+                return Ok(FetchResult {
+                    ok: false,
+                    models: Vec::new(),
+                    raw: String::new(),
+                    error: Some(e),
+                });
+            }
+        };
         if !(200..300).contains(&outcome.status) {
             let err_msg = format!("HTTP {}: {}", outcome.status, outcome.text.chars().take(300).collect::<String>());
+            log(&format!(
+                "FETCH_MODELS failed: {} | raw={}",
+                err_msg,
+                truncate_chars(&outcome.text, 2000)
+            ));
             return Ok(FetchResult {
                 ok: false,
                 models: Vec::new(),
@@ -1526,6 +1593,11 @@ pub async fn llm_test_fetch_models(provider_id: String, protocol_id: String) -> 
         };
         let ids = pick_all(&value, &protocol.parse.models);
         if ids.is_empty() {
+            log(&format!(
+                "FETCH_MODELS no models parsed (rule={:?}) raw={}",
+                protocol.parse.models,
+                truncate_chars(&raw, 1500)
+            ));
             return Ok(FetchResult {
                 ok: false,
                 models: Vec::new(),
@@ -2086,6 +2158,7 @@ pub struct VideoPollArgs {
     pub task_key: String,
     pub body: String,
     pub endpoint_path: String,
+    pub endpoint_poll_path: String,
     pub interval_secs: u64,
     pub max_rounds: u32,
     pub parse_overrides: Option<ParseRules>,
@@ -2101,6 +2174,7 @@ impl Default for VideoPollArgs {
             task_key: String::new(),
             body: String::new(),
             endpoint_path: String::new(),
+            endpoint_poll_path: String::new(),
             interval_secs: 5,
             max_rounds: 60,
             parse_overrides: None,
@@ -2125,9 +2199,11 @@ fn extract_failure_detail(value: &Value) -> String {
         "$.task.error.message",
         "$.task.error.code",
         "$.data[0].message",
+        "$.details",
         "$.message",
         "$.msg",
         "$.error.message",
+        "$.error.code",
         "$.error",
     ];
     let mut parts: Vec<String> = Vec::new();
@@ -2269,7 +2345,9 @@ pub async fn llm_test_video_poll(args: VideoPollArgs, channel: Channel<VideoStre
             .or_else(|| protocol.endpoints.get("video"))
             .cloned()
             .unwrap_or_else(|| ep("GET", "/videos/{task_id}", bearer()));
-        if !args.endpoint_path.trim().is_empty() {
+        if !args.endpoint_poll_path.trim().is_empty() {
+            endpoint.path = args.endpoint_poll_path.clone();
+        } else if !args.endpoint_path.trim().is_empty() {
             endpoint.path = args.endpoint_path.clone();
         }
         let url = resolve_url(&provider.base_url, &endpoint.path, &args.model_id, &args.task_id);
@@ -2455,6 +2533,7 @@ pub struct VideoCheckArgs {
     pub task_id: String,
     pub body: String,
     pub endpoint_path: String,
+    pub endpoint_poll_path: String,
     pub parse_overrides: Option<ParseRules>,
 }
 
@@ -2467,6 +2546,7 @@ impl Default for VideoCheckArgs {
             task_id: String::new(),
             body: String::new(),
             endpoint_path: String::new(),
+            endpoint_poll_path: String::new(),
             parse_overrides: None,
         }
     }
@@ -2485,7 +2565,9 @@ pub async fn llm_test_video_check(args: VideoCheckArgs) -> Result<RunResult, Str
             .or_else(|| protocol.endpoints.get("video"))
             .cloned()
             .unwrap_or_else(|| ep("GET", "/videos/{task_id}", bearer()));
-        if !args.endpoint_path.trim().is_empty() {
+        if !args.endpoint_poll_path.trim().is_empty() {
+            endpoint.path = args.endpoint_poll_path.clone();
+        } else if !args.endpoint_path.trim().is_empty() {
             endpoint.path = args.endpoint_path.clone();
         }
         let url = resolve_url(&provider.base_url, &endpoint.path, &args.model_id, &args.task_id);

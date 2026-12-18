@@ -143,7 +143,7 @@
     if (p) state.protocolId = p.protocol || 'chat_completions';
     renderProviders();
     renderModels();
-    renderProtocolTabs();
+    renderProtocols();
     renderForm();
     $('cur-model').textContent = '未选择模型';
   }
@@ -211,7 +211,7 @@
       if (p) state.protocolId = p.protocol || 'chat_completions';
       renderProviders();
       renderModels();
-      renderProtocolTabs();
+      renderProtocols();
       renderForm();
     }).catch(function (e) { toast('加载供应商失败: ' + (e.message || e), 'err'); });
   }
@@ -307,7 +307,7 @@
     $('cur-model').textContent = m.id;
     renderModels();
     renderTypeTabs();
-    renderProtocolTabs();
+    renderProtocols();
     renderForm();
     $('result-area').textContent = '等待发送测试…';
     clear($('result-chips'));
@@ -333,9 +333,6 @@
     $('proto-row').style.display = '';
     $('stream-label').style.display = isText ? '' : 'none';
     $('chk-stream').disabled = !isText;
-    $('stream-hint').textContent = isText
-      ? '协议切换与流式仅对文本模型生效；流式逐字输出并保留每个 chunk 原文'
-      : '协议按当前模型类型筛选（如视频会显示小马算力 / Wan 官方协议）；流式仅文本类型可用';
   }
 
   function fetchModels() {
@@ -347,10 +344,10 @@
     invoke('llm_test_fetch_models', { providerId: p.id, protocolId: state.protocolId })
       .then(function (r) {
         if (!r.ok) {
-          $('fetch-status').textContent = '拉取失败: ' + (r.error || '未知错误');
-          clear($('raw-box')); $('raw-box').textContent = r.raw || '';
-          return toast('拉取失败，详见原始返回', 'err');
+          showFetchFailure(r.error, r.raw);
+          return toast('拉取模型失败，可点「查看详细返回」', 'err');
         }
+        state.lastFetchError = null;
         // 合并：保留已存在模型的类型（可能是手动改过的）以及 API 未返回的手动模型
         var oldMap = {};
         (p.models || []).forEach(function (m) { oldMap[m.id] = m; });
@@ -370,8 +367,49 @@
           $('fetch-status').textContent = '共 ' + merged.length + ' 个 · 刚刚拉取';
         });
       })
-      .catch(function (e) { $('fetch-status').textContent = '出错: ' + (e.message || e); toast('拉取出错', 'err'); })
+      .catch(function (e) {
+        var msg = e && e.message ? e.message : String(e);
+        showFetchFailure(msg, '');
+        toast('拉取模型出错，可点「查看详细返回」', 'err');
+      })
       .finally(function () { btn.disabled = false; });
+  }
+
+  function showFetchFailure(error, raw) {
+    state.lastFetchError = { error: error || '未知错误', raw: raw || '' };
+    var box = $('fetch-status');
+    clear(box);
+    var shortErr = String(error || '未知错误').replace(/\s+/g, ' ');
+    if (shortErr.length > 60) shortErr = shortErr.slice(0, 60) + '…';
+    box.appendChild(el('span', { style: { color: 'var(--error-color, #ef4444)' }, text: '拉取失败: ' + shortErr + ' ' }));
+    box.appendChild(el('button', {
+      class: 'btn sm', style: { padding: '1px 6px', fontSize: '10px' },
+      text: '查看详细返回',
+      onclick: function () { openFetchErrorModal(); }
+    }));
+  }
+
+  function openFetchErrorModal() {
+    var info = state.lastFetchError || { error: '未知错误', raw: '' };
+    openModal(function (modal, close) {
+      modal.appendChild(el('h3', { text: '拉取模型失败 · 详细返回' }));
+      modal.appendChild(el('div', {
+        style: { color: 'var(--error-color, #ef4444)', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: '12px', lineHeight: '1.6' },
+        text: info.error || '未知错误'
+      }));
+      modal.appendChild(el('div', { class: 'lbl', style: { marginTop: '12px' }, text: '原始返回' }));
+      modal.appendChild(el('div', {
+        class: 'json-box',
+        style: { minHeight: '140px', maxHeight: '44vh', whiteSpace: 'pre-wrap', wordBreak: 'break-all' },
+        text: info.raw || '（无响应内容：可能是网络错误、地址无法访问或协议不支持拉取）'
+      }));
+      modal.appendChild(el('p', { class: 'hint', text: '完整请求与响应同时记录在后端日志 app.log（顶栏「后端日志」可查看）。' }));
+      modal.appendChild(el('div', { class: 'footer' },
+        el('button', { class: 'btn sm', text: '复制错误', onclick: function () { copy(info.error || ''); } }),
+        el('button', { class: 'btn sm', text: '复制原始返回', onclick: function () { copy(info.raw || ''); } }),
+        el('button', { class: 'btn primary', text: '关闭', onclick: close })
+      ));
+    });
   }
 
   // ---------- 协议 ----------
@@ -387,29 +425,29 @@
     }
   }
 
-  function renderProtocolTabs() {
-    var box = $('proto-tabs');
-    clear(box);
+  function renderProtocols() {
+    var sel = $('proto-select');
+    clear(sel);
     var list = protocolListForType(state.type);
     if (!list.some(function (p) { return p.id === state.protocolId; })) {
       state.protocolId = list.length ? list[0].id : '';
     }
     if (!list.length) {
-      box.appendChild(el('span', {
-        class: 'hint', style: { margin: 0 },
-        text: '该类型暂无协议，请到「协议解析规则」另存为自定义协议并选择对应分类'
-      }));
+      sel.appendChild(el('option', { value: '', text: '该类型暂无协议（到「协议解析规则」另存为自定义协议）' }));
+      sel.value = '';
       return;
     }
     list.forEach(function (p) {
-      box.appendChild(el('button', {
-        class: 'btn sm' + (p.id === state.protocolId ? ' on' : ''),
-        title: p.name + (p.builtin ? '' : '（自定义）'),
-        onclick: function () {
-          state.protocolId = p.id; renderProtocolTabs(); updateVideoProtocolFields(); regenerateBody();
-        }
-      }, p.name));
+      sel.appendChild(el('option', {
+        value: p.id,
+        text: p.name + (p.builtin ? '' : '（自定义）'),
+        title: p.name + (p.builtin ? '' : '（自定义）')
+      }));
     });
+    sel.value = state.protocolId;
+    sel.onchange = function () {
+      state.protocolId = sel.value; updateVideoProtocolFields(); regenerateBody();
+    };
   }
 
   // ---------- 类型 ----------
@@ -425,7 +463,7 @@
             state.model.type = t.id;
             persistModels().then(renderModels);
           }
-          renderTypeTabs(); renderForm(); renderProtocolTabs();
+          renderTypeTabs(); renderForm(); renderProtocols();
           $('video-card').style.display = t.id === 'video' ? '' : 'none';
           updateTypeVisibility();
         }
@@ -532,15 +570,8 @@
       duration: '必填，4–15 秒整数（不支持 -1）',
       media: 'MiniMax-H3：图片 role=first_frame / last_frame / reference_image；视频 reference_video；音频 reference_audio；首尾帧与参考素材互斥'
     },
-    topen_wan_video: {
-      prompt: 'Wan 3.0：model 为 wan3.0-video / wan3.0-video-prime；prompt 与 media 至少一个；prompt ≤ 20000 字符',
-      resolution: '480P / 720P / 1080P（缺省 1080P）',
-      ratio: 'adaptive / 21:9 / 16:9 / 4:3 / 1:1 / 3:4 / 9:16',
-      duration: '2–30 秒整数，或 -1（智能时长）；有视频输入时输入总时长 + 输出 ≤ 30 秒',
-      media: 'media.type：first_frame / last_frame / reference_image / reference_video / reference_audio / file / link；首尾帧与参考素材互斥；参考图 ≤ 10 张，参考视频/音频各 ≤ 5 段'
-    },
     wan_video: {
-      prompt: 'model：wan3.0-video / wan3.0-video-prime / happywan / happywan-prime；prompt 与 media 至少一个；wan3.0 ≤ 20000 字符，happywan ≤ 25000 字符',
+      prompt: 'model：wan3.0-video / wan3.0-video-prime / happywan / happywan-prime；prompt 与 media 至少一个；wan3.0 ≤ 20000 字符，happywan ≤ 25000 字符；DashScope 官方与 TopenRouter 都选本协议（Base 填各自根地址）；小马算力挂载用请求路径覆盖 /videos/dashscope/api/v1/services/aigc/video-generation/video-synthesis 与轮询覆盖 /videos/dashscope/api/v1/tasks/{task_id}',
       resolution: '480P / 720P / 1080P（缺省 1080P）',
       ratio: 'adaptive / 21:9 / 16:9 / 4:3 / 1:1 / 3:4 / 9:16',
       duration: 'wan3.0：2–30 秒整数或 -1；happywan：2–45 秒整数（缺省 -1）；有视频输入时输入总时长 + 输出 ≤ 30/45 秒；happywan 编辑任务 duration 必须 -1、ratio 必须 adaptive',
@@ -559,6 +590,20 @@
       ratio: '写入 settings.aspect_ratio：16:9 / 9:16 / 1:1',
       duration: '3–15 秒整数，缺省 5',
       media: 'Kling 3.0：图生视频支持 first_frame（Turbo 仅首帧）/ last_frame（3.0）；Omni 支持 first_frame / last_frame / refer_image / feature_video / base_video；动作控制支持 image / video。例：reference_image URL 按单图首帧处理，reference_video URL 按参考视频处理'
+    },
+    sand_video: {
+      prompt: 'Sand AI 原生协议：Base URL 填 https://api.sandai.cn，model 填已开通模型（如 magi-2）。parts 恰好 1 个 text（≤15000 字符），其余为素材，共 1–21 项；首尾帧请用「火山方舟 (Ark)」协议',
+      resolution: '仅支持 1080p（脚本自动写入）',
+      ratio: 'aspectRatio：宽:高（如 16:9 / 9:16 / 1:1）或 adaptive',
+      duration: '正整数秒（如 5）或 -1（模型自选）；magi-2 为 4–30 秒',
+      media: '每行一个素材：公网 HTTPS 直链或纯数字 assetId（POST /v1/assets 上传得到）。图片→reference_image（≤10），.mp4/.mov→reference_video（≤5，单段 2–30s、累计≤30s），.mp3/.wav→reference_audio（≤5，总时长≤30s）。原生接口不接收 role，首尾帧请改用方舟协议'
+    },
+    ark_video: {
+      prompt: '火山方舟 contents/generations/tasks 兼容协议：model 填模型 ID（如 magi-2）。Base URL 填到 .../api/v3：方舟官方 https://ark.cn-beijing.volces.com/api/v3，tokenpony 挂载 https://api.tokenpony.cn/v1/videos/magi/api/v3。content 共 1–21 项',
+      resolution: 'magi-2 只支持 1080p（默认）；其他方舟模型按表单值透传',
+      ratio: '21:9 / 16:9 / 4:3 / 1:1 / 3:4 / 9:16 / adaptive',
+      duration: 'magi-2：4–30 秒整数（示例 4/5）',
+      media: '火山方舟 content 素材：图片 type=image_url + role=first_frame/last_frame/reference_image；.mp4 等→video_url；.mp3 等→audio_url。--- 分段约定同其他协议；素材必须是公网 HTTPS 直链（不支持 asset://）。magi-2 首尾帧与参考素材按方舟规则，别同时传冲突 role'
     }
   };
 
@@ -601,11 +646,14 @@
         state._klingAutoPath = false;
       }
     }
+    var isSand = state.protocolId === 'sand_video';
+    var isArk = state.protocolId === 'ark_video';
     var resLabelText = isMini ? '分辨率（MiniMax：768P / 2K）'
       : (isKling ? '分辨率（Kling：720p / 1080p / 4k，Turbo/动作控制不支持 4k）'
-        : (state.protocolId === 'tokenpony_video' ? '分辨率（按模型：720P/1080P 或 480P/720P/1080P）' : '分辨率（480P / 720P / 1080P）'));
-    var durLabelText = isMini ? '时长（秒，MiniMax：4–15 整数）' : (isKling ? '时长（秒，Kling：3–15 整数）' : '时长（秒，整数）');
-    var ratioLabelText = isKling ? '宽高比（Kling：16:9 / 9:16 / 1:1）' : '宽高比';
+        : ((isSand || isArk) ? '分辨率（固定 1080p，脚本自动写入）'
+          : (state.protocolId === 'tokenpony_video' ? '分辨率（按模型：720P/1080P 或 480P/720P/1080P）' : '分辨率（480P / 720P / 1080P）')));
+    var durLabelText = isMini ? '时长（秒，MiniMax：4–15 整数）' : (isKling ? '时长（秒，Kling：3–15 整数）' : ((isSand || isArk) ? '时长（秒，4–30 整数）' : '时长（秒，整数）'));
+    var ratioLabelText = isKling ? '宽高比（Kling：16:9 / 9:16 / 1:1）' : (isSand ? '宽高比（Sand AI：写入 aspectRatio）' : (isArk ? '宽高比（方舟：写入 ratio）' : '宽高比'));
     setHint(resField, 'resolution', resLabelText, '480P / 720P / 1080P');
     setHint(durField, 'duration', durLabelText, '如 5；部分模型支持 -1（智能时长）');
     setHint(ratioField, 'ratio', ratioLabelText, '如 16:9 / 9:16 / adaptive');
@@ -638,6 +686,20 @@
       if (['720p', '1080p', '4k'].indexOf(low) === -1) low = '720p';
       resInput.value = low;
       formValues.resolution = low;
+    } else if (isSand || isArk) {
+      // Sand AI / 方舟要求时长 4–30；分辨率默认 1080p
+      if (durField) {
+        var mdi = durField.querySelector('input');
+        var mn = parseInt(formValues.duration, 10);
+        if (mdi && (isNaN(mn) || mn < 4 || mn > 30)) {
+          mdi.value = '5';
+          formValues.duration = '5';
+        }
+      }
+      if (resInput.value.trim().toLowerCase() === '480p' || !resInput.value.trim()) {
+        resInput.value = '1080p';
+        formValues.resolution = '1080p';
+      }
     } else {
       var curRes = resInput.value.trim();
       if (['768P', '2K'].indexOf(curRes) !== -1) {
@@ -761,7 +823,7 @@
       var dur = parseInt(v.duration, 10);
       if (isNaN(dur)) dur = 5;
       var media = parseMediaEntries(protoId);
-      if (protoId === 'wan_video' || protoId === 'topen_wan_video') {
+      if (protoId === 'wan_video') {
         obj = {
           model: modelId,
           input: { prompt: v.prompt || '' },
@@ -836,6 +898,52 @@
           duration: dur
         };
         if (media.length) obj.media = media;
+      } else if (protoId === 'sand_video') {
+        // Sand AI 原生协议：parts 数组（text + reference_image/video/audio，素材用 assetId 或 url）
+        var parts = [{ type: 'text', text: v.prompt || '' }];
+        media.forEach(function (m) {
+          var src = /^\d+$/.test(m.url) ? { assetId: m.url } : { url: m.url };
+          if (m.type === 'reference_video') {
+            parts.push({ type: 'reference_video', video: src });
+          } else if (m.type === 'reference_audio') {
+            parts.push({ type: 'reference_audio', audio: src });
+          } else {
+            // Sand AI 原生接口不接收 role，首尾帧请改用「火山方舟 (Ark)」协议
+            parts.push({ type: 'reference_image', image: src });
+          }
+        });
+        var sandDur = isNaN(dur) ? 5 : dur;
+        obj = {
+          model: modelId,
+          parts: parts,
+          duration: sandDur,
+          aspectRatio: v.ratio || '16:9',
+          resolution: '1080p',
+          generateAudio: true
+        };
+      } else if (protoId === 'ark_video') {
+        // 火山方舟 contents/generations/tasks：content 数组（text + image_url/video_url/audio_url，带 role）
+        var arkContent = [{ type: 'text', text: v.prompt || '' }];
+        media.forEach(function (m) {
+          if (m.type === 'reference_video') {
+            arkContent.push({ type: 'video_url', video_url: { url: m.url } });
+          } else if (m.type === 'reference_audio') {
+            arkContent.push({ type: 'audio_url', audio_url: { url: m.url } });
+          } else {
+            var role = m.type === 'first_image' ? 'first_frame' : (m.type === 'last_image' ? 'last_frame' : m.type);
+            arkContent.push({ type: 'image_url', image_url: { url: m.url }, role: role });
+          }
+        });
+        var arkDur = isNaN(dur) ? 5 : dur;
+        obj = {
+          model: modelId,
+          content: arkContent,
+          duration: arkDur,
+          ratio: v.ratio || '16:9',
+          generate_audio: true
+        };
+        // magi-2 只支持 1080p；其他方舟模型按表单分辨率透传
+        obj.resolution = (v.resolution || '1080p').toLowerCase() === '1080p' ? '1080p' : (v.resolution || '1080p');
       } else {
         obj = { model: modelId, prompt: v.prompt || '', duration: v.duration || '5', resolution: v.resolution || '720P' };
       }
@@ -903,6 +1011,7 @@
       kind: state.type,
       body: body,
       endpointPath: $('req-path').value.trim(),
+      pollPath: $('req-poll-path') ? $('req-poll-path').value.trim() : '',
       parseOverrides: null
     };
   }
@@ -952,7 +1061,14 @@
         if (f.kind === 'images') {
           area.appendChild(el('img', { class: 'result-img', src: fileUrl(f.path) }));
         } else if (f.kind === 'videos' || f.path.toLowerCase().endsWith('.mp4') || f.path.toLowerCase().endsWith('.webm')) {
-          area.appendChild(el('video', { controls: 'controls', style: { maxWidth: '100%', maxHeight: '300px', marginTop: '6px', borderRadius: '8px' }, src: fileUrl(f.path) }));
+          var v = el('video', { controls: 'controls', preload: 'metadata', style: { maxWidth: '100%', maxHeight: '300px', marginTop: '6px', borderRadius: '8px' }, src: fileUrl(f.path) });
+          v.addEventListener('error', function () {
+            var tip = el('div', { class: 'hint', style: { marginTop: '4px', color: 'var(--error-color, #ef4444)' } });
+            tip.textContent = '内嵌播放器加载失败，请点下方「打开视频目录」用系统播放器查看';
+            if (v.parentNode) v.parentNode.insertBefore(tip, v.nextSibling);
+            if (v.parentNode) v.parentNode.removeChild(v);
+          });
+          area.appendChild(v);
         } else if (f.kind === 'audio' || /\.(mp3|wav|ogg)$/i.test(f.path)) {
           area.appendChild(el('audio', { controls: 'controls', style: { width: '100%', marginTop: '6px' }, src: fileUrl(f.path) }));
         }
@@ -1191,7 +1307,8 @@
       reqLog('任务已提交: ' + sub.taskId + '，开始轮询');
       $('video-task-status').textContent = '任务 ' + sub.taskId + ' · 轮询中…';
       state.videoTask = {
-        providerId: args.providerId, protocolId: args.protocolId, modelId: args.modelId, taskId: sub.taskId
+        providerId: args.providerId, protocolId: args.protocolId, modelId: args.modelId,
+        taskId: sub.taskId, endpointPath: args.endpointPath || '', pollPath: args.pollPath || ''
       };
       $('btn-video-manual').disabled = false;
       statusText('轮询中…');
@@ -1239,6 +1356,7 @@
         args: {
           providerId: args.providerId, protocolId: args.protocolId, modelId: args.modelId,
           taskId: sub.taskId, taskKey: taskKey, body: '', endpointPath: '',
+          endpointPollPath: args.pollPath || '',
           intervalSecs: interval, maxRounds: maxRounds, parseOverrides: null
         },
         channel: ch
@@ -1264,7 +1382,9 @@
       if (!provider() || !protocol()) return toast('请先选择供应商和协议', 'err');
       vt = state.videoTask = {
         providerId: state.providerId, protocolId: state.protocolId,
-        modelId: state.model ? state.model.id : '', taskId: tid.trim()
+        modelId: state.model ? state.model.id : '', taskId: tid.trim(),
+        endpointPath: $('req-path') ? $('req-path').value.trim() : '',
+        pollPath: $('req-poll-path') ? $('req-poll-path').value.trim() : ''
       };
     }
     var btn = $('btn-video-manual');
@@ -1274,7 +1394,9 @@
     invoke('llm_test_video_check', {
       args: {
         providerId: vt.providerId, protocolId: vt.protocolId, modelId: vt.modelId,
-        taskId: vt.taskId, body: '', endpointPath: '', parseOverrides: null
+        taskId: vt.taskId, body: '',
+        endpointPath: vt.endpointPath || '', endpointPollPath: vt.pollPath || '',
+        parseOverrides: null
       }
     }).then(function (r) {
       logResponse(r);
@@ -1495,7 +1617,7 @@
               close();
               loadProtocols().then(function () {
                 state.protocolId = np.id;
-                renderProtocolTabs();
+                renderProtocols();
                 regenerateBody();
               });
             }).catch(function (e) { toast('失败: ' + (e.message || e), 'err'); });
@@ -1512,7 +1634,7 @@
       state.protocols = list;
       if (!list.find(function (p) { return p.id === state.protocolId; })) state.protocolId = list.length ? list[0].id : '';
       ensureProtocolForType();
-      renderProtocolTabs();
+      renderProtocols();
       regenerateBody();
     }).catch(function (e) { toast('加载协议失败: ' + (e.message || e), 'err'); });
   }
