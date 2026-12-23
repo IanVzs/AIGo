@@ -1004,8 +1004,11 @@ fn resolve_url(base: &str, path: &str, model: &str, task_id: &str) -> String {
     if b.ends_with("/api/v1") && p.starts_with("/api/v1/") {
         let cut = b.len() - 7;
         b.truncate(cut);
-    } else if b.ends_with("/v1") && (p.starts_with("/v2/") || p.starts_with("/api/") || p.starts_with("/v1beta/")) {
-        // 兼容把 Base 填成 .../v1：接口路径是 /v2、/api、/v1beta 这类网关根路径时不再叠加 /v1
+    } else if b.ends_with("/v1")
+        && (p.starts_with("/v1/") || p.starts_with("/v2/") || p.starts_with("/api/") || p.starts_with("/v1beta/"))
+    {
+        // 兼容把 Base 填成 .../v1：接口路径自身已带版本前缀（如 minimax_h3_video 的 /v1/models、
+        // /v2/...、/api/...、/v1beta/...）时不再叠加 /v1，避免出现 .../v1/v1/models
         let cut = b.len() - 3;
         b.truncate(cut);
     }
@@ -1799,6 +1802,7 @@ fn run_blocking(args: RunArgs) -> Result<RunResult, String> {
     let text = pick_first(&value, &rules.content).unwrap_or_default();
     let reasoning = pick_first(&value, &rules.reasoning).unwrap_or_default();
     let parse_mismatch = text.is_empty()
+        && reasoning.is_empty()
         && args.kind == "text"
         && !rules.content.trim().is_empty();
     let usage = Usage {
@@ -1985,7 +1989,9 @@ pub async fn llm_test_stream_text(args: RunArgs, channel: Channel<TextStreamEven
         }
 
         let latency = started.elapsed().as_millis() as u64;
-        let parse_mismatch = answer.is_empty();
+        // 推理模型可能只返回 reasoning_content（如 max_tokens 被推理耗尽，finish_reason=length），
+        // 解析到推理内容也说明协议匹配成功，不能按「未解析出正文」判定失败
+        let parse_mismatch = answer.is_empty() && reasoning.is_empty();
         let meta = build_meta(&provider, &args.model_id, "text", &body, &chunks.join("\n"));
         let files = if parse_mismatch {
             save_bytes_artifact(

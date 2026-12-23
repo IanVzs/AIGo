@@ -477,7 +477,26 @@
       { key: 'system', label: 'System 提示词（可选）', type: 'textarea', rows: 2, value: '' },
       { key: 'prompt', label: 'Prompt', type: 'textarea', rows: 4, value: '用一句话解释什么是 Tauri' },
       { key: 'temperature', label: 'Temperature', type: 'text', value: '0.3' },
-      { key: 'max_tokens', label: 'Max tokens', type: 'text', value: '1024' }
+      { key: 'max_tokens', label: 'Max tokens', type: 'text', value: '1024' },
+      {
+        key: 'cache_ttl', label: 'TTL 缓存写入', type: 'select', value: '',
+        options: [
+          { value: '', label: '默认（不传，按服务端默认 5m 自动写入）' },
+          { value: '5m', label: '5m' },
+          { value: '1h', label: '1h' },
+          { value: '__other__', label: '其他（自由填入）' }
+        ]
+      },
+      { key: 'cache_ttl_other', label: '自定义 TTL（上方选「其他」时生效）', type: 'text', value: '' },
+      {
+        key: 'reasoning_effort', label: '思考强弱', type: 'select', value: '',
+        options: [
+          { value: '', label: '默认（不传）' },
+          { value: 'low', label: 'low · 低' },
+          { value: 'high', label: 'high · 高' },
+          { value: 'max', label: 'max · 最强' }
+        ]
+      }
     ],
     image: [
       { key: 'prompt', label: 'Prompt', type: 'textarea', rows: 3, value: '一只戴宇航头盔的猫，赛博朋克风格' },
@@ -539,6 +558,7 @@
             var rp = $('req-path');
             if (rp) { rp.value = '/' + input.value; state._klingAutoPath = true; }
           }
+          if (d.key === 'cache_ttl') syncCacheTtlOther();
           regenerateBody();
         });
       } else {
@@ -556,7 +576,22 @@
       box.appendChild(field);
     });
     updateVideoProtocolFields();
+    syncCacheTtlOther();
     regenerateBody();
+  }
+
+  // 「其他（自由填入）」才显示自定义 TTL 输入框；其余档位隐藏且不生效
+  function syncCacheTtlOther() {
+    var box = $('form-fields');
+    if (!box) return;
+    var field = box.querySelector('[data-field="cache_ttl_other"]');
+    if (field) field.style.display = formValues.cache_ttl === '__other__' ? '' : 'none';
+  }
+
+  function resolvedCacheTtl() {
+    var sel = formValues.cache_ttl || '';
+    if (sel === '__other__') return String(formValues.cache_ttl_other || '').trim();
+    return sel;
   }
 
   var BASE_MEDIA_PLACEHOLDER = '每行一个 URL；留空 = 不传 media\n不写 ---：全部是参考图（reference_image）\n写一条 ---：前段=首帧，后段=参考图（例：url1 / --- / url2；url1 / --- 仅首帧；--- / url2 仅尾帧）\n写两条 ---：三段依次是 首帧 / 参考图 / 尾帧（首尾帧仅适用于图片）\n视频/音频素材可写「类型 URL」（如 reference_video https://x.com/a.mp4），或按 .mp4/.mp3 等扩展名自动识别';
@@ -792,12 +827,18 @@
     var modelId = state.model ? state.model.id : '';
     var obj;
     if (state.type === 'text') {
+      var ttl = resolvedCacheTtl();
+      var effort = String(v.reasoning_effort || '').trim();
       if (protoId === 'messages') {
         obj = { model: modelId, system: v.system || '', messages: [{ role: 'user', content: v.prompt || '' }], max_tokens: parseInt(v.max_tokens, 10) || 1024 };
         delete obj.stream;
+        if (ttl) obj.cache_control = { type: 'ephemeral', ttl: ttl };
+        if (effort) obj.output_config = { effort: effort };
         if ($('chk-stream').checked) obj.stream = true;
       } else if (protoId === 'responses') {
         obj = { model: modelId, instructions: v.system || '', input: v.prompt || '' };
+        if (ttl) obj.prompt_cache_options = { mode: 'implicit', ttl: ttl };
+        if (effort) obj.reasoning = { effort: effort };
         if ($('chk-stream').checked) obj.stream = true;
       } else if (protoId === 'generate_content') {
         var parts = [];
@@ -815,6 +856,8 @@
           max_tokens: parseInt(v.max_tokens, 10) || 1024,
           stream: $('chk-stream').checked
         };
+        if (ttl) obj.prompt_cache_options = { mode: 'implicit', ttl: ttl };
+        if (effort) obj.reasoning_effort = effort;
         if (!$('chk-stream').checked) delete obj.stream;
       }
     } else if (state.type === 'image') {
