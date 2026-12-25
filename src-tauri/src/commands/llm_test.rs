@@ -1025,8 +1025,48 @@ fn is_loopback_url(url: &str) -> bool {
     matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
 }
 
+/// 只保留 Base URL 的 scheme://host[:port]，丢弃其中的路径 / 查询 / 片段。
+/// 手填「请求路径覆盖」时，填入的 path 通常是完整接口路径（自带 /v1、/api/v1 等），
+/// 而 Base URL 一般填成 .../v1，直接拼接会产生 /v1/v1/... 之类的错误地址。
+fn base_origin(base: &str) -> String {
+    let s = base.trim();
+    if let Ok(mut u) = reqwest::Url::parse(s) {
+        u.set_path("");
+        u.set_query(None);
+        u.set_fragment(None);
+        return u.as_str().trim_end_matches('/').to_string();
+    }
+    if let Some(idx) = s.find("://") {
+        let rest = &s[idx + 3..];
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        return format!("{}://{}", &s[..idx + 3], authority);
+    }
+    s.trim_end_matches('/').to_string()
+}
+
+/// 计算最终请求地址：
+/// - 未填写路径覆盖：沿用协议默认路径，与 Base URL 拼接（保留原有兼容裁剪）；
+/// - 已填写路径覆盖：只与 Base URL 的 host 拼接，忽略 Base URL 中的任何 URI。
+fn resolve_endpoint_url(
+    base: &str,
+    default_path: &str,
+    override_path: &str,
+    model: &str,
+    task_id: &str,
+) -> String {
+    let override_path = override_path.trim();
+    if override_path.is_empty() {
+        return resolve_url(base, default_path, model, task_id);
+    }
+    let origin = base_origin(base);
+    resolve_url(&origin, override_path, model, task_id)
+}
+
 fn resolve_url(base: &str, path: &str, model: &str, task_id: &str) -> String {
     let mut p = path.replace("{model}", model).replace("{task_id}", task_id);
+    if p.starts_with("http://") || p.starts_with("https://") {
+        return p;
+    }
     if !p.starts_with('/') {
         p.insert(0, '/');
     }
@@ -1741,16 +1781,12 @@ fn resolve_endpoint(protocol: &ProtocolConfig, args: &RunArgs) -> Result<Endpoin
     } else {
         args.kind.as_str()
     };
-    let mut endpoint = protocol
+    protocol
         .endpoints
         .get(key_name)
         .or_else(|| protocol.endpoints.get(args.kind.as_str()))
         .cloned()
-        .ok_or_else(|| format!("协议 {} 不支持类型 {}", protocol.name, args.kind))?;
-    if !args.endpoint_path.trim().is_empty() {
-        endpoint.path = args.endpoint_path.clone();
-    }
-    Ok(endpoint)
+        .ok_or_else(|| format!("协议 {} 不支持类型 {}", protocol.name, args.kind))
 }
 
 #[command]
@@ -1758,7 +1794,7 @@ pub fn llm_test_preview_request(args: RunArgs) -> Result<RequestPreview, String>
     let provider = provider_by_id(&args.provider_id)?;
     let protocol = resolve_protocol(&args.protocol_id).ok_or("协议不存在")?;
     let endpoint = resolve_endpoint(&protocol, &args)?;
-    let url = resolve_url(&provider.base_url, &endpoint.path, &args.model_id, "");
+    let url = resolve_endpoint_url(&provider.base_url, &endpoint.path, &args.endpoint_path, &args.model_id, "");
     let masked = mask_key(&provider.api_key);
     let headers = endpoint
         .headers
@@ -1790,7 +1826,7 @@ fn run_blocking(args: RunArgs) -> Result<RunResult, String> {
     let rules = merged_rules(&protocol, args.parse_overrides.clone());
 
     let endpoint = resolve_endpoint(&protocol, &args)?;
-    let url = resolve_url(&provider.base_url, &endpoint.path, &args.model_id, "");
+    let url = resolve_endpoint_url(&provider.base_url, &endpoint.path, &args.endpoint_path, &args.model_id, "");
     let raw_body = if args.body.trim().is_empty() { "{}".to_string() } else { args.body.clone() };
     log(&format!(
         "RUN start kind={} model={} protocol={} url={}",
@@ -1942,16 +1978,13 @@ pub async fn llm_test_stream_text(args: RunArgs, channel: Channel<TextStreamEven
             }
         };
         let rules = merged_rules(&protocol, args.parse_overrides.clone());
-        let mut endpoint = protocol
+        let endpoint = protocol
             .endpoints
             .get("text_stream")
             .or_else(|| protocol.endpoints.get("text"))
             .cloned()
             .unwrap_or_else(|| ep("POST", "/chat/completions", bearer()));
-        if !args.endpoint_path.trim().is_empty() {
-            endpoint.path = args.endpoint_path.clone();
-        }
-        let url = resolve_url(&provider.base_url, &endpoint.path, &args.model_id, "");
+        let url = resolve_endpoint_url(&provider.base_url, &endpoint.path, &args.endpoint_path, &args.model_id, "");
         let body = if args.body.trim().is_empty() { "{}".to_string() } else { args.body.clone() };
 
         let masked_headers: Vec<String> = endpoint
@@ -2111,15 +2144,12 @@ pub async fn llm_test_video_submit(args: VideoSubmitArgs) -> Result<RunResult, S
         let provider = provider_by_id(&args.provider_id)?;
         let protocol = resolve_protocol(&args.protocol_id).ok_or("协议不存在")?;
         let rules = merged_rules(&protocol, args.parse_overrides.clone());
-        let mut endpoint = protocol
+        let endpoint = protocol
             .endpoints
             .get("video")
             .cloned()
             .ok_or_else(|| "该协议不支持视频生成".to_string())?;
-        if !args.endpoint_path.trim().is_empty() {
-            endpoint.path = args.endpoint_path.clone();
-        }
-        let url = resolve_url(&provider.base_url, &endpoint.path, &args.model_id, "");
+        let url = resolve_endpoint_url(&provider.base_url, &endpoint.path, &args.endpoint_path, &args.model_id, "");
         let body = if args.body.trim().is_empty() { "{}".into() } else { args.body.clone() };
         log(&format!(
             "VIDEO_SUBMIT start provider={} protocol={} model={} url={}",
@@ -2394,18 +2424,18 @@ pub async fn llm_test_video_poll(args: VideoPollArgs, channel: Channel<VideoStre
             }
         };
         let rules = merged_rules(&protocol, args.parse_overrides.clone());
-        let mut endpoint = protocol
+        let endpoint = protocol
             .endpoints
             .get("video_poll")
             .or_else(|| protocol.endpoints.get("video"))
             .cloned()
             .unwrap_or_else(|| ep("GET", "/videos/{task_id}", bearer()));
-        if !args.endpoint_poll_path.trim().is_empty() {
-            endpoint.path = args.endpoint_poll_path.clone();
-        } else if !args.endpoint_path.trim().is_empty() {
-            endpoint.path = args.endpoint_path.clone();
-        }
-        let url = resolve_url(&provider.base_url, &endpoint.path, &args.model_id, &args.task_id);
+        let poll_override = if !args.endpoint_poll_path.trim().is_empty() {
+            args.endpoint_poll_path.as_str()
+        } else {
+            args.endpoint_path.as_str()
+        };
+        let url = resolve_endpoint_url(&provider.base_url, &endpoint.path, poll_override, &args.model_id, &args.task_id);
         let flag = Arc::new(AtomicBool::new(false));
         {
             let mut map = VIDEO_CANCEL.lock().unwrap();
@@ -2614,18 +2644,18 @@ pub async fn llm_test_video_check(args: VideoCheckArgs) -> Result<RunResult, Str
         let provider = provider_by_id(&args.provider_id)?;
         let protocol = resolve_protocol(&args.protocol_id).ok_or("协议不存在")?;
         let rules = merged_rules(&protocol, args.parse_overrides.clone());
-        let mut endpoint = protocol
+        let endpoint = protocol
             .endpoints
             .get("video_poll")
             .or_else(|| protocol.endpoints.get("video"))
             .cloned()
             .unwrap_or_else(|| ep("GET", "/videos/{task_id}", bearer()));
-        if !args.endpoint_poll_path.trim().is_empty() {
-            endpoint.path = args.endpoint_poll_path.clone();
-        } else if !args.endpoint_path.trim().is_empty() {
-            endpoint.path = args.endpoint_path.clone();
-        }
-        let url = resolve_url(&provider.base_url, &endpoint.path, &args.model_id, &args.task_id);
+        let poll_override = if !args.endpoint_poll_path.trim().is_empty() {
+            args.endpoint_poll_path.as_str()
+        } else {
+            args.endpoint_path.as_str()
+        };
+        let url = resolve_endpoint_url(&provider.base_url, &endpoint.path, poll_override, &args.model_id, &args.task_id);
         log(&format!(
             "VIDEO_CHECK start task_id={} model={} protocol={} url={}",
             args.task_id, args.model_id, protocol.id, url
@@ -2790,4 +2820,44 @@ pub fn llm_test_open_artifact_dir(kind: Option<String>) -> Result<(), String> {
         std::process::Command::new("xdg-open").arg(&path).spawn().map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{base_origin, resolve_endpoint_url};
+
+    #[test]
+    fn base_origin_strips_uri() {
+        assert_eq!(base_origin("https://api.example.com/v1/"), "https://api.example.com");
+        assert_eq!(base_origin("https://api.example.com:8443/api/v1?x=1#f"), "https://api.example.com:8443");
+        assert_eq!(base_origin("http://127.0.0.1:8080/v1"), "http://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn override_path_joins_host_only() {
+        assert_eq!(
+            resolve_endpoint_url("https://api.example.com/v1", "/chat/completions", "/v1/chat/completions", "gpt-4", ""),
+            "https://api.example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_endpoint_url("https://dashscope.aliyuncs.com/api/v1", "/videos", "/api/v1/tasks/t-1", "wan", "t-1"),
+            "https://dashscope.aliyuncs.com/api/v1/tasks/t-1"
+        );
+        assert_eq!(
+            resolve_endpoint_url("https://api.beijing.klingai.com/v1", "/videos", "/text-to-video/kling-3.0", "k", "t-1"),
+            "https://api.beijing.klingai.com/text-to-video/kling-3.0"
+        );
+        assert_eq!(
+            resolve_endpoint_url("https://api.example.com/v1", "/chat/completions", "", "gpt-4", ""),
+            "https://api.example.com/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_endpoint_url("https://api.example.com/v1", "/videos/{task_id}", "", "m", "t-9"),
+            "https://api.example.com/v1/videos/t-9"
+        );
+        assert_eq!(
+            resolve_endpoint_url("https://api.example.com/v1", "/videos", "https://other.example.org/x", "m", ""),
+            "https://other.example.org/x"
+        );
+    }
 }

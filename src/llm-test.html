@@ -196,9 +196,9 @@
               <div class="req-preview" id="req-preview">选择供应商与模型后显示实际请求地址与认证头</div>
               <textarea class="mono json-edit" id="req-body" spellcheck="false" placeholder="{}"></textarea>
               <div class="hint" style="margin-top:6px">发送以此处内容为准 · 可改结构适配私有接口 · URL 路径可在下方单独指定</div>
-              <div class="lbl">请求路径覆盖（可选）</div>
+              <div class="lbl">请求路径覆盖（可选 · 仅拼 Host，忽略 Base URL 中的 URI）</div>
               <input class="mono" id="req-path" placeholder="留空用协议默认，如 /v1/chat/completions 或 /models/{model}:generateContent">
-              <div class="lbl" style="margin-top:8px">轮询路径覆盖（可选，仅视频）</div>
+              <div class="lbl" style="margin-top:8px">轮询路径覆盖（可选，仅视频 · 仅拼 Host）</div>
               <input class="mono" id="req-poll-path" placeholder="留空用协议默认，如 /api/v1/tasks/{task_id}">
             </div>
           </div>
