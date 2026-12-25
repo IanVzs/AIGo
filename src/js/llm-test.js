@@ -31,6 +31,7 @@
     providers: [],
     protocols: [],
     providerId: null,
+    modelQuery: '',
     model: null,
     type: 'text',
     protocolId: 'chat_completions',
@@ -139,6 +140,9 @@
   function selectProvider(id) {
     state.providerId = id;
     state.model = null;
+    state.modelQuery = '';
+    var ms = $('model-search');
+    if (ms) ms.value = '';
     var p = provider();
     if (p) state.protocolId = p.protocol || 'chat_completions';
     renderProviders();
@@ -222,10 +226,18 @@
     clear(list);
     var p = provider();
     $('model-provider').textContent = p ? '· ' + p.name : '';
-    $('fetch-status').textContent = p && p.models && p.models.length ? ('共 ' + p.models.length + ' 个 · 缓存于本地') : '';
+    var all = (p && p.models) ? p.models : [];
+    var q = String(state.modelQuery || '').trim().toLowerCase();
+    var shown = !q ? all : all.filter(function (m) {
+      var typeLabel = TYPES.find(function (t) { return t.id === m.type; });
+      var hay = (String(m.id || '') + ' ' + String(m.type || '') + ' ' + (typeLabel ? typeLabel.label : '')).toLowerCase();
+      return hay.indexOf(q) !== -1;
+    });
+    $('fetch-status').textContent = all.length ? ('共 ' + all.length + ' 个' + (q ? ' · 匹配 ' + shown.length + ' 个' : '') + ' · 缓存于本地') : '';
     if (!p) { list.appendChild(el('div', { class: 'empty', text: '请先选择供应商' })); return; }
-    if (!p.models || !p.models.length) { list.appendChild(el('div', { class: 'empty', text: '点上方按钮拉取模型列表' })); return; }
-    p.models.forEach(function (m) {
+    if (!all.length) { list.appendChild(el('div', { class: 'empty', text: '点上方按钮拉取模型列表' })); return; }
+    if (!shown.length) { list.appendChild(el('div', { class: 'empty', text: '没有匹配「' + state.modelQuery.trim() + '」的模型' })); return; }
+    shown.forEach(function (m) {
       var typeLabel = TYPES.find(function (t) { return t.id === m.type; });
       var card = el('div', {
         class: 'model-row' + (state.model && state.model.id === m.id ? ' active' : ''),
@@ -508,14 +520,14 @@
       {
         key: 'kling_mode', label: 'Kling 接口形态', type: 'select', value: 'text-to-video/kling-3.0',
         options: [
-          { value: 'text-to-video/kling-3.0', label: '文生视频 · kling-3.0（/text-to-video/kling-3.0）' },
-          { value: 'image-to-video/kling-3.0', label: '图生视频 · kling-3.0（/image-to-video/kling-3.0）' },
-          { value: 'text-to-video/kling-3.0-turbo', label: '文生视频 · kling-3.0-turbo（/text-to-video/kling-3.0-turbo）' },
-          { value: 'image-to-video/kling-3.0-turbo', label: '图生视频 · kling-3.0-turbo（/image-to-video/kling-3.0-turbo）' },
-          { value: 'omni-video/kling-3.0-omni', label: 'Omni 视频 · kling-3.0-omni（/omni-video/kling-3.0-omni）' },
-          { value: 'motion-control/kling-3.0', label: '动作控制 · kling-3.0（/motion-control/kling-3.0）' }
+          { value: 'text-to-video/kling-3.0', label: '文生视频 · kling-3.0（/text-to-video/kling-3.0）' }
         ]
       },
+      { key: 'kling_audio', label: 'Kling 音频 settings.audio', type: 'select', value: '', options: [{ value: '', label: '默认（不传）' }] },
+      { key: 'kling_multi_shot', label: 'Kling 多镜头 settings.multi_shot', type: 'select', value: '', options: [{ value: '', label: '默认（不传）' }] },
+      { key: 'kling_character_orientation', label: 'Kling 动作控制人物朝向 settings.character_orientation', type: 'select', value: 'video', options: [{ value: 'video', label: 'video（跟随参考视频，视频最长 30s）' }, { value: 'image', label: 'image（跟随参考图，视频最长 10s）' }] },
+      { key: 'kling_dynamic_range', label: 'Kling 动态范围 settings.dynamic_range', type: 'select', value: '', options: [{ value: '', label: '默认（不传）' }] },
+      { key: 'kling_prompt_mode', label: 'Kling 4.5 提示词模式 settings.prompt_mode', type: 'select', value: '', options: [{ value: '', label: '默认（不传）' }] },
       { key: 'reference_images', label: '参考素材 URL（每行一个，留空=不传 media）', type: 'textarea', rows: 4, value: '' },
       { key: 'resolution', label: '分辨率', type: 'text', value: '480P' },
       { key: 'ratio', label: '宽高比（16:9 / 9:16 / adaptive …）', type: 'text', value: '16:9' },
@@ -557,6 +569,7 @@
           if (d.key === 'kling_mode') {
             var rp = $('req-path');
             if (rp) { rp.value = '/' + input.value; state._klingAutoPath = true; }
+            updateVideoProtocolFields();
           }
           if (d.key === 'cache_ttl') syncCacheTtlOther();
           regenerateBody();
@@ -620,11 +633,11 @@
       media: 'happyhorse：r2v 用 reference_image（1–9 张）；i2v 用 first_frame；video-edit 必须带 reference_video（可加 reference_image）；首尾帧与参考素材互斥'
     },
     kling3_video: {
-      prompt: 'Kling 3.0：文生视频必填顶层 prompt；图生视频/Omni/动作控制的 prompt 放进 contents（type=prompt）；首尾帧与参考项互斥',
-      resolution: '720p / 1080p / 4k（Turbo 与动作控制不支持 4k）',
-      ratio: '写入 settings.aspect_ratio：16:9 / 9:16 / 1:1',
-      duration: '3–15 秒整数，缺省 5',
-      media: 'Kling 3.0：图生视频支持 first_frame（Turbo 仅首帧）/ last_frame（3.0）；Omni 支持 first_frame / last_frame / refer_image / feature_video / base_video；动作控制支持 image / video。例：reference_image URL 按单图首帧处理，reference_video URL 按参考视频处理'
+      prompt: 'Kling 3.0/4.0/4.5 官方新接口：文生视频用顶层 prompt + settings；图生/Omni/动作控制用 contents（prompt + 素材）',
+      resolution: '按模型与形态限制：3.0-Turbo 720p/1080p；3.0 720p/1080p/4k；4.0 720p/1080p/4k；4.0-Flash 仅 720p；4.5-Preview 480p/1080p；动作控制 720p/1080p',
+      ratio: '写入 settings.aspect_ratio（仅文生/Omni）：3.0 为 16:9/9:16/1:1；4.0 系为 21:9/16:9/9:16/1:1/4:3/3:4（Omni 另支持 adaptive）；4.5 另支持 adaptive',
+      duration: '3.0 系 3–15 秒；4.0 3–30 秒；4.0-Flash 3–20 秒；4.5-Preview 3–45 秒；动作控制无 duration',
+      media: '图生视频：3.0 支持 first_frame / last_frame / element；3.0-Turbo、4.0-Flash 仅 first_frame；4.0 支持 first_frame / middle_frame / last_frame；4.5 支持 first_frame + last_frame（最多 2 张）。Omni：3.0 支持 first_frame / last_frame / refer_image / feature_video / base_video / element；4.0 另支持 middle_frame；4.0-Flash 仅 first_frame / refer_image / feature_video / base_video / element。动作控制：image（参考图）+ video（动作视频）。可用「类型 URL」显式指定类型，如 middle_frame https://...'
     },
     sand_video: {
       prompt: 'Sand AI 原生协议：Base URL 填 https://api.sandai.cn，model 填已开通模型（如 magi-2）。parts 恰好 1 个 text（≤15000 字符），其余为素材，共 1–21 项；首尾帧请用「火山方舟 (Ark)」协议',
@@ -643,6 +656,97 @@
   };
 
   // 按当前视频协议更新各字段的提示、placeholder 与默认值
+  // Kling 各模型的官方新接口差异（3.0/3.0-Turbo/3.0-Omni/4.0/4.0-Flash/4.5-Preview）
+  // 统一：POST /{text-to-video|image-to-video|omni-video|motion-control}/<pathModel>；轮询 GET /tasks?task_ids=
+  function klingModelInfo() {
+    var raw = String((state.model && state.model.id) || '').trim();
+    var low = raw.toLowerCase();
+    var pathModel = 'kling-3.0';
+    if (/kling[\s_-]*4[._]5/.test(low)) pathModel = 'kling-4.5-preview';
+    else if (/kling[\s_-]*4[._]0[\s_-]*flash/.test(low)) pathModel = 'kling-4.0-flash';
+    else if (/kling[\s_-]*4[._]0/.test(low)) pathModel = 'kling-4.0';
+    else if (/kling[\s_-]*3[._]0[\s_-]*turbo/.test(low)) pathModel = 'kling-3.0-turbo';
+    else if (/kling[\s_-]*3[._]0[\s_-]*omni/.test(low)) pathModel = 'kling-3.0-omni';
+    else if (/kling[\s_-]*3[._]0/.test(low)) pathModel = 'kling-3.0';
+
+    var base = {
+      pathModel: pathModel,
+      modes: ['text-to-video', 'image-to-video'],
+      res: ['720p', '1080p'],
+      defaultRes: '720p',
+      duration: [3, 15],
+      ratios: ['16:9', '9:16', '1:1'],
+      omniRatios: null,
+      audioText: [],
+      audioImage: [],
+      audioOmni: [],
+      audioMotion: [],
+      multiShot: false,
+      dynamicRange: false,
+      promptMode: false,
+      imageTypes: ['first_frame'],
+      omniTypes: []
+    };
+    if (pathModel === 'kling-3.0-turbo') {
+      return base;
+    }
+    if (pathModel === 'kling-3.0') {
+      base.modes = ['text-to-video', 'image-to-video', 'omni-video', 'motion-control'];
+      base.res = ['720p', '1080p', '4k'];
+      base.audioText = base.audioImage = ['native', 'off'];
+      base.audioOmni = ['native', 'original', 'off'];
+      base.audioMotion = ['original', 'off'];
+      base.multiShot = true;
+      base.imageTypes = ['first_frame', 'last_frame', 'element'];
+      base.omniTypes = ['first_frame', 'last_frame', 'refer_image', 'feature_video', 'base_video', 'element'];
+      return base;
+    }
+    if (pathModel === 'kling-3.0-omni') {
+      base.modes = ['omni-video'];
+      base.res = ['720p', '1080p', '4k'];
+      base.audioOmni = ['native', 'original', 'off'];
+      base.multiShot = true;
+      base.omniTypes = ['first_frame', 'last_frame', 'refer_image', 'feature_video', 'base_video', 'element'];
+      return base;
+    }
+    if (pathModel === 'kling-4.0') {
+      base.modes = ['text-to-video', 'image-to-video', 'omni-video'];
+      base.res = ['720p', '1080p', '4k'];
+      base.defaultRes = '1080p';
+      base.duration = [3, 30];
+      base.ratios = ['21:9', '16:9', '9:16', '1:1', '4:3', '3:4'];
+      base.omniRatios = ['21:9', '16:9', '9:16', '1:1', '4:3', '3:4', 'adaptive'];
+      base.audioOmni = ['native', 'original'];
+      base.dynamicRange = true;
+      base.imageTypes = ['first_frame', 'middle_frame', 'last_frame'];
+      base.omniTypes = ['first_frame', 'middle_frame', 'last_frame', 'refer_image', 'feature_video', 'base_video', 'element'];
+      return base;
+    }
+    if (pathModel === 'kling-4.0-flash') {
+      base.modes = ['text-to-video', 'image-to-video', 'omni-video'];
+      base.res = ['720p'];
+      base.defaultRes = '720p';
+      base.duration = [3, 20];
+      base.ratios = ['21:9', '16:9', '9:16', '1:1', '4:3', '3:4'];
+      base.omniRatios = ['21:9', '16:9', '9:16', '1:1', '4:3', '3:4', 'adaptive'];
+      base.audioOmni = ['native', 'original'];
+      base.imageTypes = ['first_frame'];
+      base.omniTypes = ['first_frame', 'refer_image', 'feature_video', 'base_video', 'element'];
+      return base;
+    }
+    if (pathModel === 'kling-4.5-preview') {
+      base.modes = ['text-to-video', 'image-to-video'];
+      base.res = ['480p', '1080p'];
+      base.defaultRes = '1080p';
+      base.duration = [3, 45];
+      base.ratios = ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16', 'adaptive'];
+      base.promptMode = true;
+      base.imageTypes = ['first_frame', 'last_frame'];
+      return base;
+    }
+    return base;
+  }
+
   function updateVideoProtocolFields() {
     if (state.type !== 'video') return;
     var box = $('form-fields');
@@ -667,11 +771,32 @@
     var isKling = state.protocolId === 'kling3_video';
     var klingField = box.querySelector('[data-field="kling_mode"]');
     var reqPath = $('req-path');
+    var km = isKling ? klingModelInfo() : null;
+    var kAction = '';
     if (isKling) {
-      if (klingField) klingField.style.display = '';
+      var kOpts = km.modes.map(function (action) {
+        var label = action === 'text-to-video' ? '文生视频'
+          : action === 'image-to-video' ? '图生视频'
+            : action === 'omni-video' ? 'Omni 视频' : '动作控制';
+        // 3.0 的 Omni 能力走 /omni-video/kling-3.0-omni；文生/图生/动作控制走 kling-3.0
+        var pathModel = (action === 'omni-video' && km.pathModel === 'kling-3.0') ? 'kling-3.0-omni' : km.pathModel;
+        return { value: action + '/' + pathModel, label: label + ' · ' + pathModel + '（/' + action + '/' + pathModel + '）' };
+      });
+      if (klingField) {
+        klingField.style.display = '';
+        var kSel = klingField.querySelector('select');
+        if (kSel) {
+          var curAction = String(formValues.kling_mode || '').split('/')[0];
+          var picked = kOpts.find(function (o) { return o.value.split('/')[0] === curAction; }) || kOpts[0];
+          clear(kSel);
+          kOpts.forEach(function (o) { kSel.appendChild(el('option', { value: o.value, text: o.label })); });
+          kSel.value = picked.value;
+          formValues.kling_mode = picked.value;
+        }
+      }
+      kAction = String(formValues.kling_mode || kOpts[0].value).split('/')[0];
       if (reqPath && (!reqPath.value.trim() || state._klingAutoPath)) {
-        var mode = formValues.kling_mode || 'text-to-video/kling-3.0';
-        reqPath.value = '/' + mode;
+        reqPath.value = '/' + formValues.kling_mode;
         state._klingAutoPath = true;
       }
     } else {
@@ -681,14 +806,63 @@
         state._klingAutoPath = false;
       }
     }
+    // Kling 专属参数行：按模型 / 接口形态显示并重建可选项
+    var KLING_AUDIO_LABELS = { native: 'native（原生音频）', original: 'original（保留参考视频原声）', off: 'off（关闭音频）' };
+    function klingFieldSelect(key, visible, values, labels) {
+      var f = box.querySelector('[data-field="' + key + '"]');
+      if (!f) return;
+      f.style.display = visible ? '' : 'none';
+      if (!visible) { formValues[key] = ''; return; }
+      var sel = f.querySelector('select');
+      if (!sel) return;
+      var cur = formValues[key];
+      var opts = [{ value: '', label: '默认（不传）' }].concat((values || []).map(function (val) {
+        return { value: val, label: (labels && labels[val]) || val };
+      }));
+      clear(sel);
+      opts.forEach(function (o) { sel.appendChild(el('option', { value: o.value, text: o.label })); });
+      sel.value = opts.some(function (o) { return o.value === cur; }) ? cur : '';
+      formValues[key] = sel.value;
+    }
+    if (isKling) {
+      var audioVals = kAction === 'text-to-video' ? km.audioText
+        : kAction === 'image-to-video' ? km.audioImage
+          : kAction === 'omni-video' ? km.audioOmni : km.audioMotion;
+      klingFieldSelect('kling_audio', audioVals.length > 0, audioVals, KLING_AUDIO_LABELS);
+      klingFieldSelect('kling_multi_shot', km.multiShot && kAction !== 'motion-control', ['true', 'false'], { 'true': 'true（生成多镜头）', 'false': 'false（关闭多镜头）' });
+      klingFieldSelect('kling_dynamic_range', km.dynamicRange, ['sdr', 'hdr'], { sdr: 'sdr', hdr: 'hdr（仅 1080p/4k）' });
+      klingFieldSelect('kling_prompt_mode', km.promptMode && (kAction === 'text-to-video' || kAction === 'image-to-video'), ['director', 'precision'], { director: 'director', precision: 'precision（白名单企业）' });
+      var orientField = box.querySelector('[data-field="kling_character_orientation"]');
+      if (orientField) {
+        orientField.style.display = kAction === 'motion-control' ? '' : 'none';
+        if (kAction === 'motion-control') {
+          var oSel = orientField.querySelector('select');
+          if (oSel) { formValues.kling_character_orientation = oSel.value || 'video'; }
+        }
+      }
+    } else {
+      ['kling_audio', 'kling_multi_shot', 'kling_character_orientation', 'kling_dynamic_range', 'kling_prompt_mode'].forEach(function (key) {
+        var f = box.querySelector('[data-field="' + key + '"]');
+        if (f) f.style.display = 'none';
+      });
+    }
     var isSand = state.protocolId === 'sand_video';
     var isArk = state.protocolId === 'ark_video';
+    var klingModeLabel = isKling ? (kAction === 'text-to-video' ? '文生视频' : kAction === 'image-to-video' ? '图生视频' : kAction === 'omni-video' ? 'Omni 视频' : '动作控制') : '';
     var resLabelText = isMini ? '分辨率（MiniMax：768P / 2K）'
-      : (isKling ? '分辨率（Kling：720p / 1080p / 4k，Turbo/动作控制不支持 4k）'
+      : (isKling ? ('分辨率（Kling ' + km.pathModel + ' · ' + klingModeLabel + '：' + (kAction === 'motion-control' ? ['720p', '1080p'] : km.res).join(' / ') + '）')
         : ((isSand || isArk) ? '分辨率（固定 1080p，脚本自动写入）'
           : (state.protocolId === 'tokenpony_video' ? '分辨率（按模型：720P/1080P 或 480P/720P/1080P）' : '分辨率（480P / 720P / 1080P）')));
-    var durLabelText = isMini ? '时长（秒，MiniMax：4–15 整数）' : (isKling ? '时长（秒，Kling：3–15 整数）' : ((isSand || isArk) ? '时长（秒，4–30 整数）' : '时长（秒，整数）'));
-    var ratioLabelText = isKling ? '宽高比（Kling：16:9 / 9:16 / 1:1）' : (isSand ? '宽高比（Sand AI：写入 aspectRatio）' : (isArk ? '宽高比（方舟：写入 ratio）' : '宽高比'));
+    var durLabelText = isMini ? '时长（秒，MiniMax：4–15 整数）' : (isKling ? ('时长（秒，Kling ' + km.pathModel + '：' + km.duration[0] + '–' + km.duration[1] + ' 整数' + (kAction === 'motion-control' ? '；动作控制不传 duration' : '') + '）') : ((isSand || isArk) ? '时长（秒，4–30 整数）' : '时长（秒，整数）'));
+    var ratioLabelText = isKling ? ('宽高比（Kling ' + (kAction === 'omni-video' && km.omniRatios ? km.omniRatios : km.ratios).join(' / ') + (kAction === 'image-to-video' || kAction === 'motion-control' ? '；当前形态不写入' : '') + '）')
+      : (isSand ? '宽高比（Sand AI：写入 aspectRatio）' : (isArk ? '宽高比（方舟：写入 ratio）' : '宽高比'));
+    if (isKling) {
+      if (durField) durField.style.display = kAction === 'motion-control' ? 'none' : '';
+      if (ratioField) ratioField.style.display = (kAction === 'image-to-video' || kAction === 'motion-control') ? 'none' : '';
+    } else {
+      if (durField) durField.style.display = '';
+      if (ratioField) ratioField.style.display = '';
+    }
     setHint(resField, 'resolution', resLabelText, '480P / 720P / 1080P');
     setHint(durField, 'duration', durLabelText, '如 5；部分模型支持 -1（智能时长）');
     setHint(ratioField, 'ratio', ratioLabelText, '如 16:9 / 9:16 / adaptive');
@@ -718,9 +892,28 @@
       }
     } else if (isKling) {
       var low = resInput.value.trim().toLowerCase();
-      if (['720p', '1080p', '4k'].indexOf(low) === -1) low = '720p';
+      var klingRes = kAction === 'motion-control' ? ['720p', '1080p'] : km.res;
+      if (klingRes.indexOf(low) === -1) low = km.defaultRes;
+      else if (low === '480p' && km.defaultRes === '1080p') low = '1080p'; // 4.5 的 480p 是草稿模式，默认用 1080p
       resInput.value = low;
       formValues.resolution = low;
+      if (kAction !== 'motion-control' && durField) {
+        var kdurInput = durField.querySelector('input');
+        var kn = parseInt(formValues.duration, 10);
+        if (kdurInput && (isNaN(kn) || kn < km.duration[0] || kn > km.duration[1])) {
+          var kd = Math.max(km.duration[0], Math.min(km.duration[1], 5));
+          kdurInput.value = String(kd);
+          formValues.duration = String(kd);
+        }
+      }
+      if ((kAction === 'text-to-video' || kAction === 'omni-video') && ratioField) {
+        var kRatioInput = ratioField.querySelector('input');
+        var rVals = kAction === 'omni-video' && km.omniRatios ? km.omniRatios : km.ratios;
+        if (kRatioInput && rVals.indexOf(String(formValues.ratio || '').trim()) === -1) {
+          kRatioInput.value = rVals[0];
+          formValues.ratio = rVals[0];
+        }
+      }
     } else if (isSand || isArk) {
       // Sand AI / 方舟要求时长 4–30；分辨率默认 1080p
       if (durField) {
@@ -779,7 +972,7 @@
       }
     });
     var out = [];
-    var EXPLICIT_TYPES = ['reference_image', 'reference_video', 'reference_audio', 'first_frame', 'last_frame', 'first_image', 'last_image', 'file', 'link', 'refer_image', 'feature_video', 'base_video', 'image', 'video', 'element'];
+    var EXPLICIT_TYPES = ['reference_image', 'reference_video', 'reference_audio', 'first_frame', 'middle_frame', 'last_frame', 'first_image', 'last_image', 'file', 'link', 'refer_image', 'feature_video', 'base_video', 'image', 'video', 'element', 'voice'];
     function push(list, defaultType) {
       list.forEach(function (raw) {
         var type = defaultType;
@@ -897,40 +1090,68 @@
         obj = { model: modelId, duration: mmDur, resolution: mmRes, content: mmContent };
         if (v.ratio) obj.ratio = v.ratio;
       } else if (protoId === 'kling3_video') {
-        // Kling 3.0 官方结构：文生视频用顶层 prompt；图生视频/Omni/动作控制用 contents 数组
-        var kmode = v.kling_mode || 'text-to-video/kling-3.0';
-        var ksettings = {
-          resolution: String(v.resolution || '720p').toLowerCase(),
-          duration: dur,
-          aspect_ratio: v.ratio || '16:9'
-        };
-        if (/^text-to-video\//.test(kmode)) {
-          obj = { prompt: v.prompt || '', settings: ksettings };
+        // Kling 官方新接口（3.0 / 3.0-Turbo / 3.0-Omni / 4.0 / 4.0-Flash / 4.5-Preview）：
+        // 文生视频用顶层 prompt + settings；图生 / Omni / 动作控制用 contents 数组（prompt + 素材）
+        var km = klingModelInfo();
+        var kmode = v.kling_mode || ('text-to-video/' + km.pathModel);
+        var kaction = String(kmode).split('/')[0];
+        var kres = String(v.resolution || '').trim().toLowerCase() || km.defaultRes;
+        var ks = { resolution: kres };
+        if (kaction !== 'motion-control') ks.duration = dur;
+        if (kaction === 'text-to-video' || kaction === 'omni-video') ks.aspect_ratio = v.ratio || (kaction === 'omni-video' && km.omniRatios ? 'adaptive' : '16:9');
+        if (kaction === 'motion-control') ks.character_orientation = v.kling_character_orientation || 'video';
+        if (v.kling_audio) ks.audio = v.kling_audio;
+        if (v.kling_multi_shot === 'true' || v.kling_multi_shot === 'false') ks.multi_shot = v.kling_multi_shot === 'true';
+        if (v.kling_dynamic_range) ks.dynamic_range = v.kling_dynamic_range;
+        if (v.kling_prompt_mode) ks.prompt_mode = v.kling_prompt_mode;
+        if (kaction === 'text-to-video') {
+          obj = { prompt: v.prompt || '', settings: ks };
         } else {
           var kcontents = [{ type: 'prompt', text: v.prompt || '' }];
-          var isOmni = kmode.indexOf('omni-video/') === 0;
-          var isMotion = kmode.indexOf('motion-control/') === 0;
-          var isTurbo = kmode.indexOf('-turbo') !== -1;
-          media.forEach(function (m) {
-            var kt = null;
-            if (isMotion) {
-              if (['image', 'video', 'element'].indexOf(m.type) !== -1) kt = m.type;
-              else if (m.type === 'reference_image' || m.type === 'first_frame' || m.type === 'first_image') kt = 'image';
-              else if (m.type === 'reference_video') kt = 'video';
-            } else if (isOmni) {
-              if (['first_frame', 'last_frame', 'refer_image', 'feature_video', 'base_video', 'element'].indexOf(m.type) !== -1) kt = m.type;
-              else if (m.type === 'first_image') kt = 'first_frame';
-              else if (m.type === 'last_image') kt = 'last_frame';
-              else if (m.type === 'reference_image') kt = 'refer_image';
-              else if (m.type === 'reference_video') kt = 'base_video';
-            } else {
+          var kmedia = [];
+          if (kaction === 'image-to-video') {
+            media.forEach(function (m) {
+              var kt = null;
               if (m.type === 'element') kt = 'element';
-              else if (m.type === 'reference_image' || m.type === 'first_frame' || m.type === 'first_image') kt = 'first_frame';
-              else if (!isTurbo && (m.type === 'last_frame' || m.type === 'last_image')) kt = 'last_frame';
-            }
-            if (kt) kcontents.push({ type: kt, url: m.url });
-          });
-          obj = { contents: kcontents, settings: ksettings };
+              else if (m.type === 'first_frame' || m.type === 'first_image' || m.type === 'reference_image' || m.type === 'image') kt = 'first_frame';
+              else if (m.type === 'last_frame' || m.type === 'last_image') kt = 'last_frame';
+              else if (m.type === 'middle_frame') kt = 'middle_frame';
+              if (!kt || km.imageTypes.indexOf(kt) === -1) return;
+              if (kt === 'element') { kmedia.push({ type: 'element', element_id: m.url }); return; }
+              // 同一类型只保留一条，避免多张普通参考图重复映射成多个 first_frame
+              if (kmedia.some(function (x) { return x.type === kt; })) return;
+              kmedia.push({ type: kt, url: m.url });
+            });
+            kmedia.sort(function (a, b) {
+              var rank = { first_frame: 0, middle_frame: 1, last_frame: 2, element: 3 };
+              return (rank[a.type] || 0) - (rank[b.type] || 0);
+            });
+          } else if (kaction === 'omni-video') {
+            media.forEach(function (m) {
+              var kt = null;
+              if (m.type === 'first_frame' || m.type === 'first_image') kt = 'first_frame';
+              else if (m.type === 'middle_frame') kt = 'middle_frame';
+              else if (m.type === 'last_frame' || m.type === 'last_image') kt = 'last_frame';
+              else if (m.type === 'refer_image' || m.type === 'reference_image' || m.type === 'image') kt = 'refer_image';
+              else if (m.type === 'feature_video' || m.type === 'reference_video' || m.type === 'video') kt = 'feature_video';
+              else if (m.type === 'base_video') kt = 'base_video';
+              else if (m.type === 'element' || m.type === 'voice') kt = m.type;
+              if (!kt || km.omniTypes.indexOf(kt) === -1) return;
+              if (kt === 'element') { kmedia.push({ type: 'element', element_id: m.url }); return; }
+              if (kt === 'voice') { kmedia.push({ type: 'voice', voice_id: m.url }); return; }
+              kmedia.push({ type: kt, url: m.url });
+            });
+          } else if (kaction === 'motion-control') {
+            var mImage = null, mVideo = null;
+            media.forEach(function (m) {
+              if (m.type === 'image' || m.type === 'reference_image' || m.type === 'first_frame' || m.type === 'first_image') { if (!mImage) mImage = m.url; }
+              else if (m.type === 'video' || m.type === 'reference_video') { if (!mVideo) mVideo = m.url; }
+              else if (m.type === 'element' && !kmedia.some(function (x) { return x.type === 'element'; })) kmedia.push({ type: 'element', element_id: m.url });
+            });
+            if (mImage) kmedia.unshift({ type: 'image', url: mImage });
+            if (mVideo) kmedia.push({ type: 'video', url: mVideo });
+          }
+          obj = { contents: kcontents.concat(kmedia), settings: ks };
         }
       } else if (protoId === 'tokenpony_video') {
         obj = {
@@ -1727,6 +1948,13 @@
     $('btn-add-provider').onclick = function () { openProviderEditor(); };
     $('btn-fetch-models').onclick = fetchModels;
     $('btn-manual-model').onclick = addManualModel;
+    $('model-search').oninput = function () {
+      state.modelQuery = this.value;
+      renderModels();
+    };
+    $('model-search').onkeydown = function (e) {
+      if (e.key === 'Escape') { this.value = ''; state.modelQuery = ''; renderModels(); }
+    };
     $('btn-send').onclick = send;
     $('btn-proto-editor').onclick = openProtocolEditor;
     $('btn-backend-log').onclick = openBackendLog;

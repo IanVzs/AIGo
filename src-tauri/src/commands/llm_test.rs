@@ -885,10 +885,11 @@ fn builtin_protocols() -> Vec<ProtocolConfig> {
     );
     out.push(p);
 
-    // Kling 3.0（可灵官方原生结构，TopenRouter 网关透传；默认文生视频端点，前端按形态覆盖路径）
+    // Kling（可灵官方新接口，3.0 / 3.0-Turbo / 3.0-Omni / 4.0 / 4.0-Flash / 4.5-Preview 统一结构；
+    // 路径中的模型名与形态（text/image/omni/motion-control）由前端按当前模型写入）
     let mut p = ProtocolConfig {
         id: "kling3_video".into(),
-        name: "Kling 3.0（官方）".into(),
+        name: "Kling（官方）".into(),
         builtin: true,
         category: "video".into(),
         endpoints: HashMap::new(),
@@ -903,7 +904,7 @@ fn builtin_protocols() -> Vec<ProtocolConfig> {
         },
     };
     p.endpoints.insert("list".into(), ep("GET", "/v1/models", bearer()));
-    p.endpoints.insert("video".into(), ep("POST", "/text-to-video/kling-3.0", bearer()));
+    p.endpoints.insert("video".into(), ep("POST", "/text-to-video/{model}", bearer()));
     p.endpoints.insert("video_poll".into(), ep("GET", "/tasks?task_ids={task_id}", bearer()));
     out.push(p);
 
@@ -979,20 +980,50 @@ static HTTP: Lazy<Client> = Lazy::new(|| {
 /// 产物下载专用客户端：视频动辄数 MB~数十 MB，不能用 API 的 10 秒超时，
 /// 否则大文件会被中途掐断，表现为 "error decoding response body"。
 /// 禁用压缩解码，避免少数 CDN 的畸形 Content-Encoding 导致解码失败。
-static DOWNLOAD_HTTP: Lazy<Client> = Lazy::new(|| {
+fn artifact_download_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         reqwest::header::ACCEPT_ENCODING,
         reqwest::header::HeaderValue::from_static("identity"),
     );
+    headers
+}
+
+static DOWNLOAD_HTTP: Lazy<Client> = Lazy::new(|| {
     Client::builder()
         .user_agent("aigo-llm-test/1.0")
         .timeout(Duration::from_secs(300))
         .connect_timeout(Duration::from_secs(30))
-        .default_headers(headers)
+        .default_headers(artifact_download_headers())
         .build()
         .expect("failed to build artifact download http client")
 });
+
+/// 本机回环地址的产物下载客户端：显式绕过系统代理。
+/// 部分环境开了系统代理但未把 127.0.0.1 放进绕过表，浏览器能访问的本地 URL
+/// 走 reqwest 会被代理拦掉（表现为产物下载失败）。
+static DOWNLOAD_HTTP_DIRECT: Lazy<Client> = Lazy::new(|| {
+    Client::builder()
+        .no_proxy()
+        .user_agent("aigo-llm-test/1.0")
+        .timeout(Duration::from_secs(300))
+        .connect_timeout(Duration::from_secs(30))
+        .default_headers(artifact_download_headers())
+        .build()
+        .expect("failed to build direct artifact download http client")
+});
+
+fn is_loopback_url(url: &str) -> bool {
+    let rest = url.split("://").nth(1).unwrap_or("");
+    let authority = rest.split('/').next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().unwrap_or(host_port).trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
+}
 
 fn resolve_url(base: &str, path: &str, model: &str, task_id: &str) -> String {
     let mut p = path.replace("{model}", model).replace("{task_id}", task_id);
@@ -1005,7 +1036,17 @@ fn resolve_url(base: &str, path: &str, model: &str, task_id: &str) -> String {
         let cut = b.len() - 7;
         b.truncate(cut);
     } else if b.ends_with("/v1")
-        && (p.starts_with("/v1/") || p.starts_with("/v2/") || p.starts_with("/api/") || p.starts_with("/v1beta/"))
+        && (p.starts_with("/v1/")
+            || p.starts_with("/v2/")
+            || p.starts_with("/api/")
+            || p.starts_with("/v1beta/")
+            // Kling 原生路由挂在根路径（/text-to-video/{model}、/tasks），Base 带 /v1 时不能叠加
+            || p.starts_with("/text-to-video/")
+            || p.starts_with("/image-to-video/")
+            || p.starts_with("/omni-video/")
+            || p.starts_with("/motion-control/")
+            || p.starts_with("/tasks")
+            || p.starts_with("/kling/"))
     {
         // 兼容把 Base 填成 .../v1：接口路径自身已带版本前缀（如 minimax_h3_video 的 /v1/models、
         // /v2/...、/api/...、/v1beta/...）时不再叠加 /v1，避免出现 .../v1/v1/models
@@ -1215,7 +1256,8 @@ fn save_data_url_artifact(kind: &str, data_url: &str, meta: &Value) -> Result<Sa
 fn save_url_artifact(kind: &str, url: &str, meta: &Value) -> Result<SavedFile, String> {
     log(&format!("DOWNLOAD start {} ({})", truncate_chars(url, 200), kind));
     let dl_started = Instant::now();
-    let resp = match DOWNLOAD_HTTP.get(url).send() {
+    let client = if is_loopback_url(url) { &*DOWNLOAD_HTTP_DIRECT } else { &*DOWNLOAD_HTTP };
+    let resp = match client.get(url).send() {
         Ok(r) => r,
         Err(e) => {
             let msg = format!("下载产物失败: {}", e);
@@ -2295,11 +2337,18 @@ fn process_video_terminal(
         });
     } else if success && files.is_empty() {
         final_ok = false;
-        final_err = Some(if detail.is_empty() {
-            "任务状态成功，但未下载到视频：未按「结果 URL」规则解析到地址或下载失败（详见原始返回）".into()
+        let why = if !download_errors.is_empty() {
+            format!("下载失败: {}", download_errors.join("; "))
+        } else if urls.is_empty() {
+            format!(
+                "结果 URL 规则未解析到地址（规则: {}）{}",
+                rules.result_url,
+                if detail.is_empty() { String::new() } else { format!(" · {}", detail) }
+            )
         } else {
-            format!("任务状态成功，但未下载到视频: {}", detail)
-        });
+            "未获取到有效的结果地址".to_string()
+        };
+        final_err = Some(format!("任务状态成功，但未下载到视频：{}", why));
     } else if !success {
         final_err = Some(if detail.is_empty() {
             format!("任务未成功: {}", status)
