@@ -1619,7 +1619,7 @@
       return invoke('llm_test_video_poll', {
         args: {
           providerId: args.providerId, protocolId: args.protocolId, modelId: args.modelId,
-          taskId: sub.taskId, taskKey: taskKey, body: '', endpointPath: '',
+          taskId: sub.taskId, taskKey: taskKey, body: '', endpointPath: args.endpointPath || '',
           endpointPollPath: args.pollPath || '',
           intervalSecs: interval, maxRounds: maxRounds, parseOverrides: null
         },

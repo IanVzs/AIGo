@@ -1045,21 +1045,25 @@ fn base_origin(base: &str) -> String {
 }
 
 /// 计算最终请求地址：
-/// - 未填写路径覆盖：沿用协议默认路径，与 Base URL 拼接（保留原有兼容裁剪）；
-/// - 已填写路径覆盖：只与 Base URL 的 host 拼接，忽略 Base URL 中的任何 URI。
+/// - `override_path` 非空：只取 Base URL 的 host，拼覆盖路径；
+/// - `strip_base_uri` 为真但覆盖路径为空：仍只取 host，拼协议默认路径（例如只填了下发路径覆盖、
+///   轮询用默认路径时，避免 Base URL 的 /v1 与默认路径叠加）；
+/// - 两者都为假：沿用协议默认路径与 Base URL 拼接（保留原有兼容裁剪）。
 fn resolve_endpoint_url(
     base: &str,
     default_path: &str,
     override_path: &str,
     model: &str,
     task_id: &str,
+    strip_base_uri: bool,
 ) -> String {
     let override_path = override_path.trim();
-    if override_path.is_empty() {
+    if override_path.is_empty() && !strip_base_uri {
         return resolve_url(base, default_path, model, task_id);
     }
     let origin = base_origin(base);
-    resolve_url(&origin, override_path, model, task_id)
+    let path = if override_path.is_empty() { default_path } else { override_path };
+    resolve_url(&origin, path, model, task_id)
 }
 
 fn resolve_url(base: &str, path: &str, model: &str, task_id: &str) -> String {
@@ -1293,7 +1297,52 @@ fn save_data_url_artifact(kind: &str, data_url: &str, meta: &Value) -> Result<Sa
     save_bytes_artifact(kind, bytes, &ext, meta)
 }
 
-fn save_url_artifact(kind: &str, url: &str, meta: &Value) -> Result<SavedFile, String> {
+fn same_host(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(ua), Ok(ub)) => match (ua.host_str(), ub.host_str()) {
+            (Some(ha), Some(hb)) => ha.eq_ignore_ascii_case(hb),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// 结果地址补全：完整 http(s)/data URL 原样使用；相对路径（如 /files/xxx.mp4）按 Base URL 的 Host 补全。
+fn resolve_artifact_url(url: &str, base_url: &str) -> String {
+    let u = url.trim();
+    if u.is_empty() || u.starts_with("http://") || u.starts_with("https://") || u.starts_with("data:") {
+        return u.to_string();
+    }
+    let origin = base_origin(base_url);
+    if u.starts_with('/') {
+        format!("{}{}", origin, u)
+    } else {
+        format!("{}/{}", origin, u)
+    }
+}
+
+fn save_artifact_from_url(
+    kind: &str,
+    url: &str,
+    meta: &Value,
+    provider: &TestProvider,
+) -> Result<SavedFile, String> {
+    let resolved = resolve_artifact_url(url, &provider.base_url);
+    if resolved.starts_with("data:") {
+        return save_data_url_artifact(kind, &resolved, meta);
+    }
+    if !resolved.starts_with("http://") && !resolved.starts_with("https://") {
+        return Err(format!("结果地址格式不支持: {}", truncate_chars(url, 120)));
+    }
+    save_url_artifact(kind, &resolved, meta, provider)
+}
+
+fn save_url_artifact(
+    kind: &str,
+    url: &str,
+    meta: &Value,
+    provider: &TestProvider,
+) -> Result<SavedFile, String> {
     log(&format!("DOWNLOAD start {} ({})", truncate_chars(url, 200), kind));
     let dl_started = Instant::now();
     let client = if is_loopback_url(url) { &*DOWNLOAD_HTTP_DIRECT } else { &*DOWNLOAD_HTTP };
@@ -1304,6 +1353,25 @@ fn save_url_artifact(kind: &str, url: &str, meta: &Value) -> Result<SavedFile, S
             log(&format!("DOWNLOAD error: {}", msg));
             return Err(msg);
         }
+    };
+    let status = resp.status().as_u16();
+    // 部分 new-api 挂载的 /files/... 需要同平台鉴权：仅在结果地址与 Base URL 同主机、
+    // 且首次 401/403 时带供应商 API Key 重试一次（不把 Key 发给第三方 CDN）。
+    let resp = if (status == 401 || status == 403)
+        && same_host(url, &provider.base_url)
+        && !provider.api_key.trim().is_empty()
+    {
+        log(&format!("DOWNLOAD retry with auth on HTTP {} {}", status, truncate_chars(url, 200)));
+        match client.get(url).bearer_auth(&provider.api_key).send() {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("下载产物失败: {}", e);
+                log(&format!("DOWNLOAD error: {}", msg));
+                return Err(msg);
+            }
+        }
+    } else {
+        resp
     };
     let status = resp.status().as_u16();
     let ct = resp
@@ -1794,7 +1862,7 @@ pub fn llm_test_preview_request(args: RunArgs) -> Result<RequestPreview, String>
     let provider = provider_by_id(&args.provider_id)?;
     let protocol = resolve_protocol(&args.protocol_id).ok_or("协议不存在")?;
     let endpoint = resolve_endpoint(&protocol, &args)?;
-    let url = resolve_endpoint_url(&provider.base_url, &endpoint.path, &args.endpoint_path, &args.model_id, "");
+    let url = resolve_endpoint_url(&provider.base_url, &endpoint.path, &args.endpoint_path, &args.model_id, "", !args.endpoint_path.trim().is_empty());
     let masked = mask_key(&provider.api_key);
     let headers = endpoint
         .headers
@@ -1826,7 +1894,7 @@ fn run_blocking(args: RunArgs) -> Result<RunResult, String> {
     let rules = merged_rules(&protocol, args.parse_overrides.clone());
 
     let endpoint = resolve_endpoint(&protocol, &args)?;
-    let url = resolve_endpoint_url(&provider.base_url, &endpoint.path, &args.endpoint_path, &args.model_id, "");
+    let url = resolve_endpoint_url(&provider.base_url, &endpoint.path, &args.endpoint_path, &args.model_id, "", !args.endpoint_path.trim().is_empty());
     let raw_body = if args.body.trim().is_empty() { "{}".to_string() } else { args.body.clone() };
     log(&format!(
         "RUN start kind={} model={} protocol={} url={}",
@@ -1894,28 +1962,14 @@ fn run_blocking(args: RunArgs) -> Result<RunResult, String> {
     if args.kind == "image" {
         let urls = pick_all(&value, &rules.image_urls);
         for u in &urls {
-            let r = if u.starts_with("data:") {
-                save_data_url_artifact("images", u, &meta)
-            } else if u.starts_with("http") {
-                save_url_artifact("images", u, &meta)
-            } else {
-                continue;
-            };
-            if let Ok(f) = r {
+            if let Ok(f) = save_artifact_from_url("images", u, &meta, &provider) {
                 files.push(f);
             }
         }
     } else if args.kind == "audio" {
         let urls = pick_all(&value, &rules.audio_url);
         for u in &urls {
-            let r = if u.starts_with("data:") {
-                save_data_url_artifact("audio", u, &meta)
-            } else if u.starts_with("http") {
-                save_url_artifact("audio", u, &meta)
-            } else {
-                continue;
-            };
-            if let Ok(f) = r {
+            if let Ok(f) = save_artifact_from_url("audio", u, &meta, &provider) {
                 files.push(f);
             }
         }
@@ -1984,7 +2038,7 @@ pub async fn llm_test_stream_text(args: RunArgs, channel: Channel<TextStreamEven
             .or_else(|| protocol.endpoints.get("text"))
             .cloned()
             .unwrap_or_else(|| ep("POST", "/chat/completions", bearer()));
-        let url = resolve_endpoint_url(&provider.base_url, &endpoint.path, &args.endpoint_path, &args.model_id, "");
+        let url = resolve_endpoint_url(&provider.base_url, &endpoint.path, &args.endpoint_path, &args.model_id, "", !args.endpoint_path.trim().is_empty());
         let body = if args.body.trim().is_empty() { "{}".to_string() } else { args.body.clone() };
 
         let masked_headers: Vec<String> = endpoint
@@ -2149,7 +2203,7 @@ pub async fn llm_test_video_submit(args: VideoSubmitArgs) -> Result<RunResult, S
             .get("video")
             .cloned()
             .ok_or_else(|| "该协议不支持视频生成".to_string())?;
-        let url = resolve_endpoint_url(&provider.base_url, &endpoint.path, &args.endpoint_path, &args.model_id, "");
+        let url = resolve_endpoint_url(&provider.base_url, &endpoint.path, &args.endpoint_path, &args.model_id, "", !args.endpoint_path.trim().is_empty());
         let body = if args.body.trim().is_empty() { "{}".into() } else { args.body.clone() };
         log(&format!(
             "VIDEO_SUBMIT start provider={} protocol={} model={} url={}",
@@ -2337,15 +2391,7 @@ fn process_video_terminal(
         .map(|v| pick_all(v, &rules.result_url))
         .unwrap_or_default();
     for u in &urls {
-        let r = if u.starts_with("data:") {
-            save_data_url_artifact("videos", u, &meta)
-        } else if u.starts_with("http") {
-            save_url_artifact("videos", u, &meta)
-        } else {
-            download_errors.push(format!("结果地址格式不支持: {}", truncate_chars(u, 120)));
-            continue;
-        };
-        match r {
+        match save_artifact_from_url("videos", u, &meta, provider) {
             Ok(f) => {
                 log(&format!("VIDEO_RESULT artifact saved: {}", f.path));
                 files.push(f);
@@ -2430,12 +2476,15 @@ pub async fn llm_test_video_poll(args: VideoPollArgs, channel: Channel<VideoStre
             .or_else(|| protocol.endpoints.get("video"))
             .cloned()
             .unwrap_or_else(|| ep("GET", "/videos/{task_id}", bearer()));
-        let poll_override = if !args.endpoint_poll_path.trim().is_empty() {
-            args.endpoint_poll_path.as_str()
-        } else {
-            args.endpoint_path.as_str()
-        };
-        let url = resolve_endpoint_url(&provider.base_url, &endpoint.path, poll_override, &args.model_id, &args.task_id);
+        let strip_base_uri = !args.endpoint_path.trim().is_empty() || !args.endpoint_poll_path.trim().is_empty();
+        let url = resolve_endpoint_url(
+            &provider.base_url,
+            &endpoint.path,
+            &args.endpoint_poll_path,
+            &args.model_id,
+            &args.task_id,
+            strip_base_uri,
+        );
         let flag = Arc::new(AtomicBool::new(false));
         {
             let mut map = VIDEO_CANCEL.lock().unwrap();
@@ -2650,12 +2699,15 @@ pub async fn llm_test_video_check(args: VideoCheckArgs) -> Result<RunResult, Str
             .or_else(|| protocol.endpoints.get("video"))
             .cloned()
             .unwrap_or_else(|| ep("GET", "/videos/{task_id}", bearer()));
-        let poll_override = if !args.endpoint_poll_path.trim().is_empty() {
-            args.endpoint_poll_path.as_str()
-        } else {
-            args.endpoint_path.as_str()
-        };
-        let url = resolve_endpoint_url(&provider.base_url, &endpoint.path, poll_override, &args.model_id, &args.task_id);
+        let strip_base_uri = !args.endpoint_path.trim().is_empty() || !args.endpoint_poll_path.trim().is_empty();
+        let url = resolve_endpoint_url(
+            &provider.base_url,
+            &endpoint.path,
+            &args.endpoint_poll_path,
+            &args.model_id,
+            &args.task_id,
+            strip_base_uri,
+        );
         log(&format!(
             "VIDEO_CHECK start task_id={} model={} protocol={} url={}",
             args.task_id, args.model_id, protocol.id, url
@@ -2824,7 +2876,7 @@ pub fn llm_test_open_artifact_dir(kind: Option<String>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{base_origin, resolve_endpoint_url};
+    use super::{base_origin, resolve_artifact_url, resolve_endpoint_url, same_host};
 
     #[test]
     fn base_origin_strips_uri() {
@@ -2836,28 +2888,76 @@ mod tests {
     #[test]
     fn override_path_joins_host_only() {
         assert_eq!(
-            resolve_endpoint_url("https://api.example.com/v1", "/chat/completions", "/v1/chat/completions", "gpt-4", ""),
+            resolve_endpoint_url("https://api.example.com/v1", "/chat/completions", "/v1/chat/completions", "gpt-4", "", true),
             "https://api.example.com/v1/chat/completions"
         );
         assert_eq!(
-            resolve_endpoint_url("https://dashscope.aliyuncs.com/api/v1", "/videos", "/api/v1/tasks/t-1", "wan", "t-1"),
+            resolve_endpoint_url("https://dashscope.aliyuncs.com/api/v1", "/videos", "/api/v1/tasks/t-1", "wan", "t-1", true),
             "https://dashscope.aliyuncs.com/api/v1/tasks/t-1"
         );
         assert_eq!(
-            resolve_endpoint_url("https://api.beijing.klingai.com/v1", "/videos", "/text-to-video/kling-3.0", "k", "t-1"),
+            resolve_endpoint_url("https://api.beijing.klingai.com/v1", "/videos", "/text-to-video/kling-3.0", "k", "t-1", true),
             "https://api.beijing.klingai.com/text-to-video/kling-3.0"
         );
         assert_eq!(
-            resolve_endpoint_url("https://api.example.com/v1", "/chat/completions", "", "gpt-4", ""),
+            resolve_endpoint_url("https://api.example.com/v1", "/chat/completions", "", "gpt-4", "", false),
             "https://api.example.com/v1/chat/completions"
         );
         assert_eq!(
-            resolve_endpoint_url("https://api.example.com/v1", "/videos/{task_id}", "", "m", "t-9"),
+            resolve_endpoint_url("https://api.example.com/v1", "/videos/{task_id}", "", "m", "t-9", false),
             "https://api.example.com/v1/videos/t-9"
         );
+        // 只填下发路径覆盖、轮询用默认路径时仍只拼 Host，避免 /v1 叠加
         assert_eq!(
-            resolve_endpoint_url("https://api.example.com/v1", "/videos", "https://other.example.org/x", "m", ""),
+            resolve_endpoint_url("https://api.example.com/v1", "/videos/{task_id}", "", "m", "t-9", true),
+            "https://api.example.com/videos/t-9"
+        );
+        assert_eq!(
+            resolve_endpoint_url("https://api.example.com/v1", "/videos", "https://other.example.org/x", "m", "", true),
             "https://other.example.org/x"
         );
+    }
+
+    #[test]
+    fn submit_and_poll_overrides_are_independent() {
+        let base = "http://hznspacetoken1.ylinkf.com/v1";
+        assert_eq!(
+            resolve_endpoint_url(base, "/v2/video_generation", "/compat/v2/video_generation", "m", "", true),
+            "http://hznspacetoken1.ylinkf.com/compat/v2/video_generation"
+        );
+        assert_eq!(
+            resolve_endpoint_url(
+                base,
+                "/v2/query/video_generation/{task_id}",
+                "/compat/v2/query/video_generation/{task_id}",
+                "m",
+                "task_KGJ4gJBetsgs8eYbxGptgcwC1ma5RuNp",
+                true
+            ),
+            "http://hznspacetoken1.ylinkf.com/compat/v2/query/video_generation/task_KGJ4gJBetsgs8eYbxGptgcwC1ma5RuNp"
+        );
+    }
+
+    #[test]
+    fn artifact_url_keeps_absolute_and_resolves_relative() {
+        let base = "http://hznspacetoken1.ylinkf.com/v1";
+        assert_eq!(
+            resolve_artifact_url("http://hznspacetoken1.ylinkf.com/files/abc.mp4", base),
+            "http://hznspacetoken1.ylinkf.com/files/abc.mp4"
+        );
+        assert_eq!(
+            resolve_artifact_url("https://mediainf.cdn.minimax.cn/out.mp4?auth_key=x", base),
+            "https://mediainf.cdn.minimax.cn/out.mp4?auth_key=x"
+        );
+        assert_eq!(
+            resolve_artifact_url("/files/abc.mp4", base),
+            "http://hznspacetoken1.ylinkf.com/files/abc.mp4"
+        );
+        assert_eq!(
+            resolve_artifact_url("files/abc.mp4", base),
+            "http://hznspacetoken1.ylinkf.com/files/abc.mp4"
+        );
+        assert!(same_host("http://hznspacetoken1.ylinkf.com/files/a.mp4", base));
+        assert!(!same_host("https://mediainf.cdn.minimax.cn/out.mp4", base));
     }
 }
