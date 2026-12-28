@@ -528,6 +528,22 @@
       { key: 'kling_character_orientation', label: 'Kling 动作控制人物朝向 settings.character_orientation', type: 'select', value: 'video', options: [{ value: 'video', label: 'video（跟随参考视频，视频最长 30s）' }, { value: 'image', label: 'image（跟随参考图，视频最长 10s）' }] },
       { key: 'kling_dynamic_range', label: 'Kling 动态范围 settings.dynamic_range', type: 'select', value: '', options: [{ value: '', label: '默认（不传）' }] },
       { key: 'kling_prompt_mode', label: 'Kling 4.5 提示词模式 settings.prompt_mode', type: 'select', value: '', options: [{ value: '', label: '默认（不传）' }] },
+      {
+        key: 'wan_audio', label: 'DashScope 音频 parameters.audio', type: 'select', value: 'true',
+        options: [
+          { value: 'true', label: 'true（开启音频，默认）' },
+          { value: 'false', label: 'false（关闭音频）' },
+          { value: '', label: '不传（按服务端默认）' }
+        ]
+      },
+      {
+        key: 'audio_setting', label: 'HappyHorse 编辑声音 audio_setting', type: 'select', value: '',
+        options: [
+          { value: '', label: '默认（不传，服务端 auto）' },
+          { value: 'auto', label: 'auto（自动）' },
+          { value: 'origin', label: 'origin（保留原声）' }
+        ]
+      },
       { key: 'reference_images', label: '参考素材 URL（每行一个，留空=不传 media）', type: 'textarea', rows: 4, value: '' },
       { key: 'resolution', label: '分辨率', type: 'text', value: '480P' },
       { key: 'ratio', label: '宽高比（16:9 / 9:16 / adaptive …）', type: 'text', value: '16:9' },
@@ -751,6 +767,14 @@
     if (state.type !== 'video') return;
     var box = $('form-fields');
     var hints = VIDEO_PROTOCOL_HINTS[state.protocolId] || {};
+    var isHappyEdit = state.protocolId === 'wan_video' && /happyhorse.*video-edit/i.test(state.model ? state.model.id : '');
+    if (isHappyEdit) {
+      hints = Object.assign({}, hints, {
+        prompt: 'HappyHorse 视频编辑：编辑指令 ≤ 2500 字符；输出时长跟随输入视频（3–15 秒，>15 秒截取前 15 秒）',
+        resolution: '编辑仅 720P / 1080P（默认 1080P；1.0 全系无 480P）',
+        media: '有且仅有 1 个视频（写 video URL 或按 .mp4 自动识别，type=video）；可另加 0–5 个 reference_image'
+      });
+    }
     var resField = box.querySelector('[data-field="resolution"]');
     var durField = box.querySelector('[data-field="duration"]');
     var ratioField = box.querySelector('[data-field="ratio"]');
@@ -769,6 +793,14 @@
     }
     var isMini = state.protocolId === 'minimax_h3_video';
     var isKling = state.protocolId === 'kling3_video';
+    var audioSettingField = box.querySelector('[data-field="audio_setting"]');
+    if (audioSettingField) audioSettingField.style.display = isHappyEdit ? '' : 'none';
+    var wanAudioField = box.querySelector('[data-field="wan_audio"]');
+    if (wanAudioField) {
+      wanAudioField.style.display = (state.protocolId === 'wan_video' && !isHappyEdit) ? '' : 'none';
+      var waSel = wanAudioField.querySelector('select');
+      if (waSel) waSel.title = 'DashScope 通用文生/图生视频契约：parameters.audio（true/false，默认 true）；HappyHorse 编辑无此字段，改用 audio_setting';
+    }
     var klingField = box.querySelector('[data-field="kling_mode"]');
     var reqPath = $('req-path');
     var km = isKling ? klingModelInfo() : null;
@@ -849,14 +881,18 @@
     var isSand = state.protocolId === 'sand_video';
     var isArk = state.protocolId === 'ark_video';
     var klingModeLabel = isKling ? (kAction === 'text-to-video' ? '文生视频' : kAction === 'image-to-video' ? '图生视频' : kAction === 'omni-video' ? 'Omni 视频' : '动作控制') : '';
-    var resLabelText = isMini ? '分辨率（MiniMax：768P / 2K）'
-      : (isKling ? ('分辨率（Kling ' + km.pathModel + ' · ' + klingModeLabel + '：' + (kAction === 'motion-control' ? ['720p', '1080p'] : km.res).join(' / ') + '）')
-        : ((isSand || isArk) ? '分辨率（固定 1080p，脚本自动写入）'
-          : (state.protocolId === 'tokenpony_video' ? '分辨率（按模型：720P/1080P 或 480P/720P/1080P）' : '分辨率（480P / 720P / 1080P）')));
+    var resLabelText = isHappyEdit ? '分辨率（HappyHorse 编辑：仅 720P / 1080P）'
+      : isMini ? '分辨率（MiniMax：768P / 2K）'
+        : (isKling ? ('分辨率（Kling ' + km.pathModel + ' · ' + klingModeLabel + '：' + (kAction === 'motion-control' ? ['720p', '1080p'] : km.res).join(' / ') + '）')
+          : ((isSand || isArk) ? '分辨率（固定 1080p，脚本自动写入）'
+            : (state.protocolId === 'tokenpony_video' ? '分辨率（按模型：720P/1080P 或 480P/720P/1080P）' : '分辨率（480P / 720P / 1080P）')));
     var durLabelText = isMini ? '时长（秒，MiniMax：4–15 整数）' : (isKling ? ('时长（秒，Kling ' + km.pathModel + '：' + km.duration[0] + '–' + km.duration[1] + ' 整数' + (kAction === 'motion-control' ? '；动作控制不传 duration' : '') + '）') : ((isSand || isArk) ? '时长（秒，4–30 整数）' : '时长（秒，整数）'));
     var ratioLabelText = isKling ? ('宽高比（Kling ' + (kAction === 'omni-video' && km.omniRatios ? km.omniRatios : km.ratios).join(' / ') + (kAction === 'image-to-video' || kAction === 'motion-control' ? '；当前形态不写入' : '') + '）')
       : (isSand ? '宽高比（Sand AI：写入 aspectRatio）' : (isArk ? '宽高比（方舟：写入 ratio）' : '宽高比'));
-    if (isKling) {
+    if (isHappyEdit) {
+      if (durField) durField.style.display = 'none';
+      if (ratioField) ratioField.style.display = 'none';
+    } else if (isKling) {
       if (durField) durField.style.display = kAction === 'motion-control' ? 'none' : '';
       if (ratioField) ratioField.style.display = (kAction === 'image-to-video' || kAction === 'motion-control') ? 'none' : '';
     } else {
@@ -877,7 +913,12 @@
     if (!resField) return;
     var resInput = resField.querySelector('input');
     if (!resInput) return;
-    if (isMini) {
+    if (isHappyEdit) {
+      if (!/^(720P|1080P)$/i.test(resInput.value.trim())) {
+        resInput.value = '1080P';
+        formValues.resolution = '1080P';
+      }
+    } else if (isMini) {
       if (['768P', '2K'].indexOf(resInput.value.trim()) === -1) {
         resInput.value = '768P';
         formValues.resolution = '768P';
@@ -1060,17 +1101,31 @@
       if (isNaN(dur)) dur = 5;
       var media = parseMediaEntries(protoId);
       if (protoId === 'wan_video') {
-        obj = {
-          model: modelId,
-          input: { prompt: v.prompt || '' },
-          parameters: {
+        var isHappyEdit = /happyhorse.*video-edit/i.test(modelId);
+        var params;
+        if (isHappyEdit) {
+          // HappyHorse 视频编辑官方契约：只支持 resolution(720P/1080P，默认1080P) 与 audio_setting(auto/origin)；
+          // 不支持 ratio / duration / audio，输出时长跟随输入视频。
+          params = { resolution: /^(720P|1080P)$/i.test(String(v.resolution || '').trim()) ? String(v.resolution).trim().toUpperCase() : '1080P' };
+          if (v.audio_setting) params.audio_setting = v.audio_setting;
+        } else {
+          params = {
             resolution: v.resolution || '720P',
             ratio: v.ratio || 'adaptive',
-            duration: dur,
-            audio: true
-          }
-        };
-        if (media.length) obj.input.media = media;
+            duration: dur
+          };
+          if (v.wan_audio === 'true') params.audio = true;
+          else if (v.wan_audio === 'false') params.audio = false;
+        }
+        obj = { model: modelId, input: { prompt: v.prompt || '' }, parameters: params };
+        if (media.length) {
+          obj.input.media = isHappyEdit ? media.map(function (m) {
+            if (m.type === 'reference_video' || m.type === 'video' || m.type === 'feature_video' || m.type === 'base_video') {
+              return { type: 'video', url: m.url };
+            }
+            return { type: 'reference_image', url: m.url };
+          }) : media;
+        }
       } else if (protoId === 'minimax_h3_video') {
         // MiniMax 官方 /v2 契约：content 数组，文本 + 带 role 的媒体项
         var mmContent = [{ type: 'text', text: v.prompt || '' }];
