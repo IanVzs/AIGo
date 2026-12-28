@@ -7,7 +7,7 @@
 [![Tauri](https://img.shields.io/badge/Tauri-2.x-24C8DB?logo=tauri&logoColor=white)](https://tauri.app/)
 [![Rust](https://img.shields.io/badge/Rust-stable-CE412B?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#-下载与安装)
-[![License](https://img.shields.io/badge/license-TBD-blue)](#-许可证)
+[![License](https://img.shields.io/badge/license-MITNC--1.0-blue)](#-许可证)
 
 内嵌 DeepSeek Harness · 管 MySQL/PostgreSQL/Redis · 写 SQL · 一堆开发者小工具  
 **原生 Rust 内核 · 离线可用 · 启动 ~1 秒 · Chat 内嵌 dsh**
@@ -99,6 +99,8 @@ AI 模型配置仍然保留，用于 SQL 自然语言生成等场景；旧版内
 
 每个工具是独立的 `src/js/tools/*.js`，  
 注册到 `tools-registry.js` 即可——**自己加新工具几行代码就行**。
+
+> 另有独立的「本地搜索」页面（侧边栏放大镜）：文件名 + 文本正文只读索引，支持搜索目录管理、增量扫描、结果高亮与正文摘要、打开 / 定位。
 
 </td>
 </tr>
@@ -456,11 +458,15 @@ aigo 不会污染应用安装目录，按 XDG Base Directory 规范把"书签"�
 - [Tauri](https://tauri.app/) — 高效轻量的桌面应用框架
 - [CodeMirror](https://codemirror.net/) — 浏览器内 SQL 编辑器
 - [r2d2](https://github.com/sfackler/r2d2) / [mysql](https://github.com/blackbeam/rust-mysql-simple) / [redis-rs](https://github.com/redis-rs/redis-rs) — Rust 数据库生态
+- [redb](https://github.com/cberner/redb) — 纯 Rust 嵌入式键值库，本地搜索索引存储（MIT OR Apache-2.0）
+- [walkdir](https://github.com/BurntSushi/walkdir) — 本地搜索的目录遍历（MIT OR Unlicense）
 
 ---
 
 ## 许可证
 
-待定。
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)，SPDX：`LicenseRef-MITNC-1.0`。
+
+在 MIT 基础上增加「No Claude」排除条款：不向 Anthropic, PBC 及其关联方授予任何权利，再分发或衍生作品须继续携带该条款。因此本项目属于 source-available，不是 OSI 认可的开源许可证（GitHub 会识别为 NOASSERTION），完整条款见 [`LICENSE`](LICENSE)。
 
 签名发布的 RPM 包对应公钥见 [`packaging/RPM-GPG-KEY-aigo-IanVzs.asc`](packaging/RPM-GPG-KEY-aigo-IanVzs.asc) ([说明](packaging/README.md))。

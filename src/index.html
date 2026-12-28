@@ -132,6 +132,12 @@
               <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6-7.8 7.8-1.6-1.6a1 1 0 0 0-1.4 0l-2.3 2.3a1 1 0 0 0 0 1.4l2.6 2.6a1 1 0 0 0 1.4 0l2.3-2.3a1 1 0 0 0 0-1.4l-1.6-1.6 7.8-7.8 1.6 1.6a1 1 0 0 0 1.4 0l2.3-2.3a1 1 0 0 0 0-1.4l-2.6-2.6a1 1 0 0 0-1.4 0z"/>
             </svg>
           </div>
+          <div class="nav-item" data-tab="search" title="本地搜索">
+            <svg class="nav-icon" viewBox="0 0 24 24">
+              <circle cx="11" cy="11" r="7"/>
+              <path d="m21 21-4.3-4.3"/>
+            </svg>
+          </div>
           <div class="nav-item" data-tab="db" title="Database">
             <svg class="nav-icon" viewBox="0 0 24 24">
               <ellipse cx="12" cy="5" rx="9" ry="3"/>
@@ -168,6 +174,9 @@
           <div id="tools" class="page active">
             <iframe data-src="tools.html" frameborder="0" id="tools-iframe"></iframe>
           </div>
+          <div id="search" class="page">
+            <iframe data-src="search.html" frameborder="0" id="search-iframe"></iframe>
+          </div>
           <div id="llmtest" class="page">
             <iframe data-src="llm-test.html" frameborder="0" id="llmtest-iframe"></iframe>
           </div>
@@ -189,6 +198,7 @@
         llmtest: document.getElementById('llmtest-iframe'),
         db: document.getElementById('db-iframe'),
         tools: document.getElementById('tools-iframe'),
+        search: document.getElementById('search-iframe'),
         settings: document.getElementById('settings-iframe')
       };
 

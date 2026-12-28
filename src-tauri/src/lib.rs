@@ -274,6 +274,15 @@ pub fn run() {
             commands::probe::start_probe_loop,
             commands::probe::stop_probe_loop,
             commands::probe::probe_connection_now,
+            // 本地搜索（文件名 + 文本正文）
+            commands::local_search::local_search_state,
+            commands::local_search::local_search_add_root,
+            commands::local_search::local_search_remove_root,
+            commands::local_search::local_search_pick_root,
+            commands::local_search::local_search_scan,
+            commands::local_search::local_search_query,
+            commands::local_search::local_search_open,
+            commands::local_search::local_search_reveal,
             // DeepSeek Harness（dsh web）内嵌
             commands::dsh::dsh_status,
             commands::dsh::dsh_connect,
