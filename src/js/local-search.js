@@ -135,23 +135,27 @@
 
   function startPolling() {
     if (pollTimer) return;
-    pollTimer = setInterval(async function () {
+    var tick = async function () {
+      if (!S.scanning) { pollTimer = null; return; }
       try {
         var s = await invoke('local_search_state');
         S = s;
         renderStats();
         if (!s.scanning) {
-          clearInterval(pollTimer);
           pollTimer = null;
           renderRoots();
           runSearch(true);
+          return;
         }
       } catch (err) { /* 轮询失败忽略，下一轮继续 */ }
-    }, 400);
+      pollTimer = setTimeout(tick, 400);
+    };
+    // 用 setTimeout 链串行轮询：上一次返回后才发下一次，避免请求堆积
+    pollTimer = setTimeout(tick, 400);
   }
 
   function stopPolling() {
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
   }
 
   function renderStats() {
@@ -162,6 +166,13 @@
     els.statScan.title = formatTimeFull(S.last_scan_ms);
     els.btnScan.disabled = !!S.scanning;
     els.btnScan.textContent = S.scanning ? '扫描中…' : (S.last_scan_ms ? '重新扫描' : '扫描索引');
+    if (els.btnCancelScan) {
+      els.btnCancelScan.style.display = S.scanning ? '' : 'none';
+      if (!S.scanning) {
+        els.btnCancelScan.disabled = false;
+        els.btnCancelScan.textContent = '取消扫描';
+      }
+    }
     els.scanProgress.classList.toggle('active', !!S.scanning);
     if (S.scanning) {
       els.scanProgressText.textContent = '正在扫描… 已发现 ' +
@@ -210,6 +221,19 @@
       runSearch(true);
     } catch (err) {
       toast('移除目录失败：' + (err && err.message ? err.message : err));
+    }
+  }
+
+  async function cancelScan() {
+    if (!S.scanning) return;
+    if (els.btnCancelScan) {
+      els.btnCancelScan.disabled = true;
+      els.btnCancelScan.textContent = '正在取消…';
+    }
+    try {
+      await invoke('local_search_cancel_scan');
+    } catch (err) {
+      toast('取消扫描失败：' + (err && err.message ? err.message : err));
     }
   }
 
@@ -385,6 +409,7 @@
 
     els.btnAddRoot.addEventListener('click', addRoot);
     els.btnScan.addEventListener('click', runScan);
+    if (els.btnCancelScan) els.btnCancelScan.addEventListener('click', cancelScan);
     els.btnMore.addEventListener('click', loadMore);
 
     els.rootsList.addEventListener('click', function (e) {
@@ -477,6 +502,7 @@
       scanProgress: $('scanProgress'),
       scanProgressText: $('scanProgressText'),
       btnScan: $('btnScan'),
+      btnCancelScan: $('btnCancelScan'),
       searchInput: $('searchInput'),
       btnClear: $('btnClear'),
       modeTabs: $('modeTabs'),

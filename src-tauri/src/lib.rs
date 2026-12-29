@@ -282,6 +282,7 @@ pub fn run() {
             commands::local_search::local_search_remove_root,
             commands::local_search::local_search_pick_root,
             commands::local_search::local_search_scan,
+            commands::local_search::local_search_cancel_scan,
             commands::local_search::local_search_query,
             commands::local_search::local_search_open,
             commands::local_search::local_search_reveal,

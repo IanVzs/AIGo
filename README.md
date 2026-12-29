@@ -459,8 +459,9 @@ aigo 不会污染应用安装目录，按 XDG Base Directory 规范把"书签"�
 - [CodeMirror](https://codemirror.net/) — 浏览器内 SQL 编辑器
 - [r2d2](https://github.com/sfackler/r2d2) / [mysql](https://github.com/blackbeam/rust-mysql-simple) / [redis-rs](https://github.com/redis-rs/redis-rs) — Rust 数据库生态
 - [redb](https://github.com/cberner/redb) — 纯 Rust 嵌入式键值库，本地搜索索引存储（MIT OR Apache-2.0）
-- [walkdir](https://github.com/BurntSushi/walkdir) — 本地搜索的目录遍历（MIT OR Unlicense）
-- [kensaku](https://github.com/yjid/kensaku) — 本地搜索的忽略规则解析（`.gitignore` / `.cursorignore` / `.kensakuignore`）与文本抽取（UTF-16 / Markdown / RTF）原样迁入 `src-tauri/vendor/kensaku/`（MIT，Copyright (c) 2026 Yash Jangid，许可证见同目录 `LICENSE`）
+- [jwalk](https://github.com/Byron/jwalk) — 本地搜索的并行目录遍历（MIT）
+- [rayon](https://github.com/rayon-rs/rayon) — 本地搜索正文抽取的并行任务（MIT OR Apache-2.0）
+- [kensaku](https://github.com/yjid/kensaku) — 本地搜索的忽略规则解析（`.gitignore` / `.cursorignore` / `.kensakuignore`）与文本抽取（UTF-16 / Markdown / RTF）原样迁入 `src-tauri/vendor/kensaku/`（MIT，Copyright (c) 2026 Yash Jangid，许可证见同目录 `LICENSE`）；整盘扫描裁剪与云占位保护策略参考其 `indexer/walker.rs`
 
 ---
 
