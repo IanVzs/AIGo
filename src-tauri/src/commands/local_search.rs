@@ -204,6 +204,24 @@ fn same_path(a: &str, b: &str) -> bool {
     }
 }
 
+/// 新建索引库时先把三张表建出来：redb 的读事务不会自动建表，
+/// 未扫描前直接查询会报 `Table 'files' does not exist`。
+fn ensure_tables(db: &Database) -> Result<(), String> {
+    let wtxn = db
+        .begin_write()
+        .map_err(|e| format!("初始化索引库失败: {}", e))?;
+    {
+        wtxn.open_table(FILES)
+            .map_err(|e| format!("初始化索引库失败: {}", e))?;
+        wtxn.open_table(CONTENTS)
+            .map_err(|e| format!("初始化索引库失败: {}", e))?;
+        wtxn.open_table(META)
+            .map_err(|e| format!("初始化索引库失败: {}", e))?;
+    }
+    wtxn.commit()
+        .map_err(|e| format!("初始化索引库失败: {}", e))
+}
+
 /// 确保全局 Store 已绑定到当前数据目录，并返回已打开的数据库句柄。
 /// 数据目录在运行期可能被迁移（set_data_directory），这里按目录变化自动重开。
 fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, String> {
@@ -214,6 +232,7 @@ fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T, String>) -> Result<T, S
     if guard.dir != dir || guard.db.is_none() {
         fs::create_dir_all(&dir).map_err(|e| format!("创建索引目录失败: {}", e))?;
         let db = Database::create(db_path()).map_err(|e| format!("打开索引库失败: {}", e))?;
+        ensure_tables(&db)?;
         guard.dir = dir;
         guard.db = Some(std::sync::Arc::new(db));
         guard.files.clear();
