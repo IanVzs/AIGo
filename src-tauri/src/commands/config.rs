@@ -1,8 +1,14 @@
+use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+
+use super::local_search::LocalSearchConfig;
 
 static CONFIG_DIR: Lazy<Mutex<Option<PathBuf>>> = Lazy::new(|| Mutex::new(None));
 
@@ -327,6 +333,9 @@ fn classify_data_entries_impl(
     let mut known = Vec::new();
     let mut unknown = Vec::new();
     let mut hidden = Vec::new();
+    // 自定义的本地搜索索引目录若落在数据目录内的某个顶层目录下，
+    // 该顶层目录必须随数据目录一起迁移（并与预览的 known 一致）。
+    let active_search_index_top = active_local_search_top(root);
     let Ok(entries) = fs::read_dir(root) else {
         return (known, unknown, hidden);
     };
@@ -349,14 +358,150 @@ fn classify_data_entries_impl(
             hidden.push(data_entry);
         } else if kind == "file" && is_known_data_file(&name) {
             known.push(data_entry);
-        } else if kind == "dir" && name == "local_search" {
-            // 本地搜索索引目录（默认位置）：随配置存储目录一起迁移
+        } else if kind == "dir"
+            && (name == "local_search"
+                || active_search_index_top.as_deref() == Some(name.as_str()))
+        {
+            // 本地搜索索引目录（默认位置，或配置在旧数据目录内的自定义位置）：
+            // 随配置存储目录一起迁移
             known.push(data_entry);
         } else {
             unknown.push(data_entry);
         }
     }
     (known, unknown, hidden)
+}
+
+/// 只读探测：本地搜索配置里的自定义索引目录是否位于 `root` 内且实际存在，
+/// 返回它所在的顶层目录名（用于预览分类）。解析失败时按默认处理，
+/// 真正的迁移前检查由 `inspect_local_search_migration` 严格拒绝。
+fn active_local_search_top(root: &Path) -> Option<String> {
+    let raw = fs::read_to_string(root.join("local_search_config.json")).ok()?;
+    let cfg: LocalSearchConfig = serde_json::from_str(&raw).ok()?;
+    let dir = cfg.index_dir.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let configured = PathBuf::from(dir);
+    if !configured.is_absolute() {
+        return None;
+    }
+    let idx = resolve_lenient(&configured);
+    if !idx.is_dir() {
+        return None;
+    }
+    let root_resolved = resolve_lenient(root);
+    let rel = idx.strip_prefix(&root_resolved).ok()?;
+    match rel.components().next()? {
+        Component::Normal(name) => {
+            let name = name.to_str()?;
+            if name.starts_with('.') {
+                None
+            } else {
+                Some(name.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 本地搜索随数据目录迁移的方案。
+struct LocalSearchMigrationPlan {
+    /// 索引目录在旧数据目录内时需要写回新目录配置文件的完整内容。
+    rewritten_config: Option<String>,
+    /// 改写后的索引目录相对新数据目录的路径。
+    rewritten_index_rel: Option<PathBuf>,
+}
+
+/// 迁移前严格检查本地搜索配置与索引位置：
+/// - 空配置：使用默认 `<数据目录>/local_search`，无需改写；
+/// - 自定义索引在旧数据目录之外：原地保留，配置原样迁移；
+/// - 自定义索引在旧数据目录之内：整个顶层目录随迁移搬走，并把配置里的
+///   绝对路径改写为新数据目录下的对应位置；
+/// - 无法安全映射的情况（配置损坏、索引=数据目录本身、隐藏在点目录内、
+///   索引路径不是目录等）直接拒绝，调用方在改动任何文件前返回错误。
+fn inspect_local_search_migration(
+    old_root: &Path,
+    new_root: &Path,
+) -> Result<LocalSearchMigrationPlan, String> {
+    let config_src = old_root.join("local_search_config.json");
+    let mut cfg = LocalSearchConfig::default();
+    match fs::read_to_string(&config_src) {
+        Ok(raw) => {
+            cfg = serde_json::from_str(&raw).map_err(|e| {
+                format!(
+                    "本地搜索配置文件 {} 无法解析（{}），为避免迁移后索引配置损坏，已拒绝迁移",
+                    config_src.display(),
+                    e
+                )
+            })?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "读取本地搜索配置文件 {} 失败（{}），已拒绝迁移",
+                config_src.display(),
+                e
+            ));
+        }
+    }
+    let raw_dir = cfg.index_dir.trim().to_string();
+    if raw_dir.is_empty() {
+        return Ok(LocalSearchMigrationPlan {
+            rewritten_config: None,
+            rewritten_index_rel: None,
+        });
+    }
+    let configured = PathBuf::from(&raw_dir);
+    if !configured.is_absolute() {
+        // 非绝对路径按当前进程工作目录解析，与数据目录无关，原样保留。
+        return Ok(LocalSearchMigrationPlan {
+            rewritten_config: None,
+            rewritten_index_rel: None,
+        });
+    }
+    let idx = resolve_lenient(&configured);
+    let old_resolved = resolve_lenient(old_root);
+    if idx == old_resolved {
+        return Err(
+            "本地搜索索引目录就是数据目录本身，无法保证迁移完整性；请先在设置中把「本地搜索索引路径」改到独立目录或恢复默认后再迁移"
+                .to_string(),
+        );
+    }
+    let Ok(rel) = idx.strip_prefix(&old_resolved) else {
+        // 索引在旧数据目录之外：配置里的绝对路径无需变化，目录原地保留。
+        return Ok(LocalSearchMigrationPlan {
+            rewritten_config: None,
+            rewritten_index_rel: None,
+        });
+    };
+    let Some(Component::Normal(top_os)) = rel.components().next() else {
+        return Err("本地搜索索引目录路径无法解析，已拒绝迁移".to_string());
+    };
+    let Some(top_name) = top_os.to_str() else {
+        return Err("本地搜索索引目录名不是 UTF-8，无法安全改写配置，已拒绝迁移".to_string());
+    };
+    if top_name.starts_with('.') {
+        return Err(format!(
+            "本地搜索索引目录位于隐藏目录 {} 内，隐藏项不参与数据迁移；请先在设置中把索引路径改到独立目录或恢复默认后再迁移",
+            top_name
+        ));
+    }
+    if idx.exists() && !idx.is_dir() {
+        return Err(format!(
+            "本地搜索索引路径 {} 不是目录，已拒绝迁移",
+            idx.display()
+        ));
+    }
+    let new_index_path = new_root.join(rel);
+    let mut rewritten = cfg.clone();
+    rewritten.index_dir = new_index_path.to_string_lossy().to_string();
+    let content = serde_json::to_string_pretty(&rewritten)
+        .map_err(|e| format!("序列化本地搜索索引配置失败: {}", e))?;
+    Ok(LocalSearchMigrationPlan {
+        rewritten_config: Some(content),
+        rewritten_index_rel: Some(rel.to_path_buf()),
+    })
 }
 
 #[tauri::command]
@@ -479,8 +624,25 @@ fn save_config_to_file(data_dir: &PathBuf) -> Result<(), String> {
     let json = serde_json::to_string_pretty(&config)
         .map_err(|e| format!("序列化配置失败: {}", e))?;
     
-    fs::write(&config_file, json)
-        .map_err(|e| format!("写入配置文件失败: {}", e))?;
+    // 先写同目录临时文件再原子替换，避免写入中途失败把原书签截断。
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_file = config_file.with_file_name(format!(
+        ".config.json.tmp-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        MIGRATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&tmp_file, json).map_err(|e| {
+        let _ = fs::remove_file(&tmp_file);
+        format!("写入配置文件失败: {}", e)
+    })?;
+    fs::rename(&tmp_file, &config_file).map_err(|e| {
+        let _ = fs::remove_file(&tmp_file);
+        format!("替换配置文件失败: {}", e)
+    })?;
     
     Ok(())
 }
@@ -499,6 +661,8 @@ pub fn get_data_directory() -> String {
 
 #[tauri::command]
 pub fn set_data_directory(new_dir: String) -> Result<String, String> {
+    // 切换前先独占本地搜索并关闭旧索引库句柄；扫描进行中则拒绝切换，避免写到一半换库。
+    let _local_search_guard = super::local_search::suspend_for_data_migration()?;
     let new_path = PathBuf::from(&new_dir);
     
     if !new_path.exists() {
@@ -519,26 +683,161 @@ pub fn set_data_directory(new_dir: String) -> Result<String, String> {
     Ok(new_dir)
 }
 
-/// 迁移数据目录内容 —— 四层防线 + 默认只搬"认识的东西"。
-///
-/// 参数（Tauri 从 JS 侧传入时用 camelCase：oldDir / newDir / migrateUnknown）：
-///   - `old_dir` / `new_dir`：源和目标物理路径
-///   - `migrate_unknown`：是否同时搬"不认识的东西"（默认 false）；unknown 里的
-///     子目录只搬顶层文件、不递归展开子目录，避免把用户手工放进去的复杂结构
-///     整个卷入迁移逻辑。
-///
-/// 返回：实际搬走的文件数。
-///
-/// 四层防线（与 py-muti-scrcpy 的 migrate_config_dir 对齐）：
-///   [层 1] 目标黑名单：check_data_dir_safety(new) == Forbidden 直接拒绝
-///   [层 2] 源与目标嵌套（含彼此）：任一方向父子关系直接拒绝
-///   [层 3] 源==目标（resolve 后）：noop 返回 0
-///   [层 4] 分类识别：默认只搬 known (.json/.jsonl)；unknown 需显式勾选
-#[tauri::command]
-pub fn migrate_data_files(
+#[derive(Debug, Clone)]
+struct MigrateItem {
+    /// 顶层项名字（相对 old_path / new_path）。
+    name: String,
+    is_dir: bool,
+}
+
+static MIGRATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 在 `parent` 下创建唯一的隐藏临时目录（暂存区 / 备份区）。
+fn create_unique_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    for _ in 0..100 {
+        let seq = MIGRATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = parent.join(format!("{}-{}-{}-{}", prefix, pid, nanos, seq));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!("创建临时目录 {} 失败: {}", dir.display(), e));
+            }
+        }
+    }
+    Err(format!("创建临时目录失败：{} 下名称持续冲突", parent.display()))
+}
+
+fn remove_migrated_item(path: &Path, is_dir: bool) -> Result<(), String> {
+    if fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    let res = if is_dir {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    res.map_err(|e| format!("清理回滚副本 {} 失败: {}", path.display(), e))
+}
+
+fn copy_file_verified(src: &Path, dst: &Path) -> Result<(), String> {
+    let expected = fs::metadata(src)
+        .map_err(|e| format!("读取源文件 {} 失败: {}", src.display(), e))?
+        .len();
+    let copied = fs::copy(src, dst)
+        .map_err(|e| format!("复制 {} 失败: {}", src.display(), e))?;
+    let actual = fs::metadata(dst)
+        .map_err(|e| format!("校验目标文件 {} 失败: {}", dst.display(), e))?
+        .len();
+    if copied != expected || actual != expected {
+        return Err(format!(
+            "复制 {} 后大小校验失败（期望 {} 字节，复制 {} 字节，目标 {} 字节）",
+            src.display(),
+            expected,
+            copied,
+            actual
+        ));
+    }
+    // 逐字节比对源与目标，确保复制内容完全一致（迁移是一次性操作，宁可多读一遍）。
+    let mut src_file = fs::File::open(src)
+        .map_err(|e| format!("重新打开源文件 {} 校验失败: {}", src.display(), e))?;
+    let mut dst_file = fs::File::open(dst)
+        .map_err(|e| format!("打开目标文件 {} 校验失败: {}", dst.display(), e))?;
+    let mut src_buf = [0u8; 64 * 1024];
+    let mut dst_buf = [0u8; 64 * 1024];
+    loop {
+        let sn = src_file
+            .read(&mut src_buf)
+            .map_err(|e| format!("读取源文件 {} 校验失败: {}", src.display(), e))?;
+        let dn = dst_file
+            .read(&mut dst_buf)
+            .map_err(|e| format!("读取目标文件 {} 校验失败: {}", dst.display(), e))?;
+        if sn != dn || src_buf[..sn] != dst_buf[..dn] {
+            return Err(format!(
+                "复制 {} 后内容校验不一致（目标 {}）",
+                src.display(),
+                dst.display()
+            ));
+        }
+        if sn == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// 把目录树完整复制到目标暂存区（源保持不动），返回复制的普通文件数。
+/// 遇到符号链接 / 设备 / FIFO 等无法保证语义的条目直接报错。
+fn copy_tree_to_staging(src: &Path, dst: &Path) -> Result<usize, String> {
+    fs::create_dir(dst).map_err(|e| format!("创建暂存目录 {} 失败: {}", dst.display(), e))?;
+    let mut count = 0usize;
+    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
+    while let Some((sdir, ddir)) = stack.pop() {
+        let entries = fs::read_dir(&sdir)
+            .map_err(|e| format!("读取目录 {} 失败: {}", sdir.display(), e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("遍历目录 {} 失败: {}", sdir.display(), e))?;
+            let p = entry.path();
+            let target = ddir.join(entry.file_name());
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("读取条目类型 {} 失败: {}", p.display(), e))?;
+            if ft.is_dir() {
+                fs::create_dir(&target)
+                    .map_err(|e| format!("创建暂存目录 {} 失败: {}", target.display(), e))?;
+                stack.push((p, target));
+            } else if ft.is_file() {
+                copy_file_verified(&p, &target)?;
+                count += 1;
+            } else {
+                return Err(format!(
+                    "目录 {} 内包含符号链接或特殊文件 {}，无法保证完整迁移",
+                    sdir.display(),
+                    p.display()
+                ));
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn cleanup_finalized_copies(new_root: &Path, finalized: &[MigrateItem]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for item in finalized.iter().rev() {
+        if let Err(e) = remove_migrated_item(&new_root.join(&item.name), item.is_dir) {
+            warnings.push(e);
+        }
+    }
+    warnings
+}
+
+fn format_cleanup_warnings(warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        String::new()
+    } else {
+        format!("\n另有清理告警：\n{}", warnings.join("\n"))
+    }
+}
+
+/// 迁移事务核心：
+/// 1. 只读预检（安全、嵌套、本地搜索配置、目标同名冲突）全部通过后才动文件；
+/// 2. 独占本地搜索并关闭 redb 句柄，拒绝在扫描进行中迁移；
+/// 3. 先把所有选中项复制到目标目录内的隐藏暂存区并逐个校验大小；
+///    （本地搜索配置若需改写，也在暂存区完成）
+/// 4. 把暂存项重命名到目标正式位置，再把源正式项重命名进源目录内的隐藏备份区；
+///    任一步失败都回滚：恢复源名称并删除目标副本，源数据保持原样；
+/// 5. 完成后原子写入数据目录书签并切换运行目录，最后清理隐藏备份。
+///    备份清理失败只留隐藏副本，不丢数据也不影响新目录使用。
+fn migrate_data_files_inner(
     old_dir: String,
     new_dir: String,
     migrate_unknown: Option<bool>,
+    switch_data_dir: bool,
 ) -> Result<usize, String> {
     let migrate_unknown = migrate_unknown.unwrap_or(false);
     let old_path = PathBuf::from(&old_dir);
@@ -572,143 +871,327 @@ pub fn migrate_data_files(
         ));
     }
 
-    if !new_path.exists() {
-        fs::create_dir_all(&new_path)
-            .map_err(|e| format!("创建目标目录失败: {}", e))?;
-    }
-    let new_resolved = resolve_lenient(&new_path);
-    // 建目录后再校一遍嵌套，防 symlink 惊喜
-    if is_nested(&new_resolved, &old_resolved) || is_nested(&old_resolved, &new_resolved) {
-        return Err("创建目标目录后发现与源嵌套（可能是 symlink），拒绝迁移。".to_string());
-    }
+    // 迁移全程独占本地搜索并关闭索引库句柄；任何提前返回都会在 Drop 时释放。
+    let _local_search_guard = super::local_search::suspend_for_data_migration()?;
+
+    // 严格检查本地搜索配置 / 索引位置：无法安全迁移时，在改动任何文件前拒绝。
+    let search_plan = inspect_local_search_migration(&old_path, &new_path)?;
 
     // 层 4：先分类，再决定搬哪些。hidden 永不搬（跟 py-muti-scrcpy 一致）。
     let (known, unknown, _hidden) = classify_data_entries_impl(&old_path);
+    let known_names: HashSet<String> = known.iter().map(|e| e.name.clone()).collect();
     let entries_to_migrate: Vec<&DataEntry> = if migrate_unknown {
         known.iter().chain(unknown.iter()).collect()
     } else {
         known.iter().collect()
     };
 
-    let mut migrated_count = 0;
-    let mut failures: Vec<String> = Vec::new();
-
+    let mut items: Vec<MigrateItem> = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
     for entry in entries_to_migrate {
         let src = old_path.join(&entry.name);
-        let dst = new_path.join(&entry.name);
-
-        // 本地搜索索引目录：递归搬走（目录内的 redb 库、roots.json 一并迁移）
-        if src.is_dir() && entry.name == "local_search" {
-            let src_res = resolve_lenient(&src);
-            let dst_res = resolve_lenient(&dst);
-            if src_res == dst_res {
-                continue;
-            }
-            match migrate_dir_tree(&src, &dst) {
-                Ok(n) => {
-                    migrated_count += n;
-                    println!("[CONFIG] 迁移目录: {:?}（{} 个文件）", entry.name, n);
+        if src.is_dir() {
+            if known_names.contains(&entry.name) {
+                if seen_names.insert(entry.name.clone()) {
+                    items.push(MigrateItem {
+                        name: entry.name.clone(),
+                        is_dir: true,
+                    });
                 }
-                Err(e) => {
-                    failures.push(format!("迁移目录 {:?} 失败: {}", entry.name, e));
-                    println!("[CONFIG] 迁移目录失败 {:?}: {}", entry.name, e);
-                }
-            }
-            continue;
-        }
-
-        // 只搬顶层文件（含 known .json/.jsonl，以及 migrate_unknown 时的 unknown 顶层文件）；
-        // unknown 里的子目录 / 非常规文件跳过——避免递归展开陷阱。
-        if !src.is_file() {
-            if migrate_unknown {
+            } else if migrate_unknown {
                 println!(
-                    "[CONFIG] 跳过非文件项 {}（迁移只处理顶层文件，如需搬子目录请手动 mv）",
+                    "[CONFIG] 跳过目录 {}（迁移只搬 aigo 认识的目录与顶层文件）",
                     entry.name
                 );
             }
             continue;
         }
-
-        // 兜底：如果 src.resolve() == dst.resolve() 就跳过
-        let src_res = resolve_lenient(&src);
-        let dst_res = resolve_lenient(&dst);
-        if src_res == dst_res {
-            continue;
-        }
-
-        match fs::copy(&src, &dst) {
-            Ok(_) => {
-                if let Err(e) = fs::remove_file(&src) {
-                    failures.push(format!("已复制但删除源文件失败 {:?}: {}", entry.name, e));
-                    println!("[CONFIG] 警告：{:?} 已复制到目标，但删除源失败：{}", entry.name, e);
-                } else {
-                    migrated_count += 1;
-                    println!("[CONFIG] 迁移文件: {:?}", entry.name);
-                }
+        if src.is_file() {
+            if seen_names.insert(entry.name.clone()) {
+                items.push(MigrateItem {
+                    name: entry.name.clone(),
+                    is_dir: false,
+                });
             }
-            Err(e) => {
-                failures.push(format!("复制 {:?} 失败: {}", entry.name, e));
-                println!("[CONFIG] 迁移文件失败 {:?}: {}", entry.name, e);
-            }
+        } else if migrate_unknown {
+            println!("[CONFIG] 跳过非普通文件项 {}", entry.name);
         }
     }
 
-    if !failures.is_empty() {
+    // 预检：所有待迁移源项必须是普通文件/目录（拒绝符号链接等），
+    // 且目标位置不能已有同名项（绝不覆盖用户已有数据）。
+    for item in &items {
+        let src = old_path.join(&item.name);
+        let meta = fs::symlink_metadata(&src)
+            .map_err(|e| format!("读取源项 {} 失败: {}", src.display(), e))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return Err(format!(
+                "待迁移项 {} 是符号链接，无法保证完整迁移，已拒绝（源数据未改动）",
+                src.display()
+            ));
+        }
+        if item.is_dir && !ft.is_dir() {
+            return Err(format!("源目录 {} 类型异常，已拒绝迁移", src.display()));
+        }
+        if !item.is_dir && !ft.is_file() {
+            return Err(format!("源文件 {} 类型异常，已拒绝迁移", src.display()));
+        }
+        let dst = new_path.join(&item.name);
+        if fs::symlink_metadata(&dst).is_ok() {
+            return Err(format!(
+                "目标目录已存在同名项 {}，为避免覆盖已拒绝迁移（源数据未改动）",
+                dst.display()
+            ));
+        }
+    }
+    if let Some(rel) = &search_plan.rewritten_index_rel {
+        let dst_idx = new_path.join(rel);
+        if fs::symlink_metadata(&dst_idx).is_ok() {
+            return Err(format!(
+                "目标位置已存在本地搜索索引路径 {}，为避免覆盖已拒绝迁移（源数据未改动）",
+                dst_idx.display()
+            ));
+        }
+    }
+
+    // 预检通过后才创建目标目录（若原本不存在）。
+    let created_new_root = match fs::symlink_metadata(&new_path) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return Err(format!(
+                    "目标路径 {} 不是目录，已拒绝迁移",
+                    new_path.display()
+                ));
+            }
+            false
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(&new_path)
+                .map_err(|e| format!("创建目标目录失败: {}", e))?;
+            true
+        }
+        Err(e) => return Err(format!("读取目标目录 {} 失败: {}", new_path.display(), e)),
+    };
+    let new_resolved = resolve_lenient(&new_path);
+    // 建目录后再校一遍嵌套，防 symlink 惊喜
+    if is_nested(&new_resolved, &old_resolved) || is_nested(&old_resolved, &new_resolved) {
+        if created_new_root {
+            let _ = fs::remove_dir(&new_path);
+        }
+        return Err("创建目标目录后发现与源嵌套（可能是 symlink），拒绝迁移。".to_string());
+    }
+
+    let staging_dir = match create_unique_dir(&new_path, ".ai-go-migrate-staging") {
+        Ok(d) => d,
+        Err(e) => {
+            if created_new_root {
+                let _ = fs::remove_dir(&new_path);
+            }
+            return Err(format!("创建目标暂存区失败: {}", e));
+        }
+    };
+
+    // 阶段一：只复制到暂存区，源目录完全不动。
+    let mut migrated_count = 0usize;
+    for item in &items {
+        let src = old_path.join(&item.name);
+        let staged = staging_dir.join(&item.name);
+        let res = if item.is_dir {
+            copy_tree_to_staging(&src, &staged)
+        } else {
+            copy_file_verified(&src, &staged).map(|_| 1usize)
+        };
+        match res {
+            Ok(n) => migrated_count += n,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staging_dir);
+                if created_new_root {
+                    let _ = fs::remove_dir(&new_path);
+                }
+                return Err(format!(
+                    "复制 {} 到目标暂存区失败，已回滚（源数据未改动）: {}",
+                    item.name, e
+                ));
+            }
+        }
+    }
+    // 本地搜索索引在旧数据目录内：改写配置中的绝对路径（写进暂存副本）。
+    if let Some(content) = &search_plan.rewritten_config {
+        let staged_cfg = staging_dir.join("local_search_config.json");
+        if let Err(e) = fs::write(&staged_cfg, content) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            if created_new_root {
+                let _ = fs::remove_dir(&new_path);
+            }
+            return Err(format!(
+                "改写本地搜索配置失败，已回滚（源数据未改动）: {}",
+                e
+            ));
+        }
+    }
+
+    // 阶段二：同一目标文件系统内 rename，把暂存项换入正式位置。
+    let mut finalized: Vec<MigrateItem> = Vec::new();
+    let mut finalize_failure: Option<(String, std::io::Error)> = None;
+    for item in &items {
+        let staged = staging_dir.join(&item.name);
+        let dest = new_path.join(&item.name);
+        match fs::rename(&staged, &dest) {
+            Ok(()) => finalized.push(item.clone()),
+            Err(e) => {
+                finalize_failure = Some((item.name.clone(), e));
+                break;
+            }
+        }
+    }
+    if let Some((failed, e)) = finalize_failure {
+        let warnings = cleanup_finalized_copies(&new_path, &finalized);
+        let _ = fs::remove_dir_all(&staging_dir);
+        if created_new_root {
+            let _ = fs::remove_dir(&new_path);
+        }
         return Err(format!(
-            "迁移完成 {} 个，但有 {} 项失败：\n{}",
-            migrated_count,
-            failures.len(),
-            failures.join("\n")
+            "把暂存项移入目标目录失败（{}），已回滚（源数据未改动）: {}{}",
+            failed,
+            e,
+            format_cleanup_warnings(&warnings)
+        ));
+    }
+    let _ = fs::remove_dir(&staging_dir);
+
+    // 阶段三：在源目录内创建隐藏备份区，把源正式项原子改名进去。
+    // 改名成功一个就记录一个；全部成功后才视为可提交。
+    let backup_dir = match create_unique_dir(&old_path, ".ai-go-migrate-backup") {
+        Ok(d) => d,
+        Err(e) => {
+            let warnings = cleanup_finalized_copies(&new_path, &finalized);
+            if created_new_root {
+                let _ = fs::remove_dir(&new_path);
+            }
+            return Err(format!(
+                "创建源目录备份区失败，已回滚（源数据未改动）: {}{}",
+                e,
+                format_cleanup_warnings(&warnings)
+            ));
+        }
+    };
+    let mut backed_up: Vec<MigrateItem> = Vec::new();
+    let mut backup_failure: Option<(String, std::io::Error)> = None;
+    for item in &items {
+        let src = old_path.join(&item.name);
+        let bak = backup_dir.join(&item.name);
+        match fs::rename(&src, &bak) {
+            Ok(()) => backed_up.push(item.clone()),
+            Err(e) => {
+                backup_failure = Some((item.name.clone(), e));
+                break;
+            }
+        }
+    }
+    if let Some((failed, e)) = backup_failure {
+        let mut restore_failures: Vec<String> = Vec::new();
+        for item in backed_up.iter().rev() {
+            if let Err(re) = fs::rename(backup_dir.join(&item.name), old_path.join(&item.name)) {
+                restore_failures.push(format!("{}: {}", item.name, re));
+            }
+        }
+        if restore_failures.is_empty() {
+            let warnings = cleanup_finalized_copies(&new_path, &finalized);
+            let _ = fs::remove_dir(&backup_dir);
+            if created_new_root {
+                let _ = fs::remove_dir(&new_path);
+            }
+            return Err(format!(
+                "提交迁移失败（{} 移入备份区失败），已回滚（源数据已恢复）: {}{}",
+                failed,
+                e,
+                format_cleanup_warnings(&warnings)
+            ));
+        }
+        // 恢复不完整：保留目标完整副本与原备份，绝不删除任何一份数据。
+        return Err(format!(
+            "提交迁移失败（{} 移入备份区失败: {}），且回滚恢复源项时部分失败：{}。\n为保护数据未删除任何副本：完整迁移副本在 {}，仍留在备份区的源项在 {}。",
+            failed,
+            e,
+            restore_failures.join("；"),
+            new_path.display(),
+            backup_dir.display()
         ));
     }
 
+    // 阶段四：原子写入书签并切换内存中的当前数据目录。
+    if switch_data_dir {
+        if let Err(e) = save_config_to_file(&new_path) {
+            let mut restore_failures: Vec<String> = Vec::new();
+            for item in backed_up.iter().rev() {
+                if let Err(re) =
+                    fs::rename(backup_dir.join(&item.name), old_path.join(&item.name))
+                {
+                    restore_failures.push(format!("{}: {}", item.name, re));
+                }
+            }
+            if restore_failures.is_empty() {
+                let warnings = cleanup_finalized_copies(&new_path, &finalized);
+                let _ = fs::remove_dir(&backup_dir);
+                if created_new_root {
+                    let _ = fs::remove_dir(&new_path);
+                }
+                return Err(format!(
+                    "写入数据目录配置失败，已回滚（源数据已恢复）: {}{}",
+                    e,
+                    format_cleanup_warnings(&warnings)
+                ));
+            }
+            return Err(format!(
+                "写入数据目录配置失败（{}），且回滚恢复源项时部分失败：{}。\n为保护数据未删除任何副本：完整迁移副本在 {}，仍留在备份区的源项在 {}。",
+                e,
+                restore_failures.join("；"),
+                new_path.display(),
+                backup_dir.display()
+            ));
+        }
+        {
+            let mut config_dir = CONFIG_DIR.lock().unwrap();
+            *config_dir = Some(new_path.clone());
+        }
+        crate::ai::reload_for_dir_change();
+    }
+
+    // 已提交：清理隐藏备份里的旧副本。清理失败只留下隐藏备份，不丢数据。
+    if let Err(e) = fs::remove_dir_all(&backup_dir) {
+        println!(
+            "[CONFIG] 警告：迁移已提交，但清理备份目录 {} 失败: {}（可手动删除该隐藏目录）",
+            backup_dir.display(),
+            e
+        );
+    }
+    for item in &finalized {
+        println!("[CONFIG] 已迁移: {}", item.name);
+    }
     Ok(migrated_count)
 }
 
-/// 递归复制 `src` 到 `dst`，每复制成功一个文件就删除源文件，最后清理空的源目录。
-fn migrate_dir_tree(src: &Path, dst: &Path) -> Result<usize, String> {
-    fs::create_dir_all(dst)
-        .map_err(|e| format!("创建目标目录 {} 失败: {}", dst.display(), e))?;
-    let mut count = 0usize;
-    let mut stack = vec![src.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let rel = dir.strip_prefix(src).map_err(|e| e.to_string())?;
-        let target_dir = dst.join(rel);
-        fs::create_dir_all(&target_dir)
-            .map_err(|e| format!("创建目录 {} 失败: {}", target_dir.display(), e))?;
-        let entries = fs::read_dir(&dir)
-            .map_err(|e| format!("读取目录 {} 失败: {}", dir.display(), e))?;
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let dest = target_dir.join(entry.file_name());
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.is_file() {
-                fs::copy(&p, &dest).map_err(|e| format!("复制 {} 失败: {}", p.display(), e))?;
-                fs::remove_file(&p).map_err(|e| format!("删除源文件 {} 失败: {}", p.display(), e))?;
-                count += 1;
-            }
-        }
-    }
-    // 自底向上清理已经空了的源目录
-    let mut all_dirs = Vec::new();
-    let mut scan = vec![src.to_path_buf()];
-    while let Some(d) = scan.pop() {
-        all_dirs.push(d.clone());
-        if let Ok(entries) = fs::read_dir(&d) {
-            for e in entries.flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    scan.push(p);
-                }
-            }
-        }
-    }
-    all_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-    for d in all_dirs {
-        let _ = fs::remove_dir(&d);
-    }
-    Ok(count)
+/// 仅做事务化文件迁移，不改运行中的数据目录书签（仅供单元测试，
+/// 不注册为 Tauri 命令；应用内统一走 `migrate_data_directory`）。
+#[cfg(test)]
+fn migrate_data_files(
+    old_dir: String,
+    new_dir: String,
+    migrate_unknown: Option<bool>,
+) -> Result<usize, String> {
+    migrate_data_files_inner(old_dir, new_dir, migrate_unknown, false)
+}
+
+/// 应用内使用的原子入口：迁移 + 书签写入 + 切换数据目录一起完成；
+/// 任一步失败都会回滚文件迁移并保持旧数据目录不变。
+#[tauri::command]
+pub fn migrate_data_directory(
+    old_dir: String,
+    new_dir: String,
+    migrate_unknown: Option<bool>,
+) -> Result<usize, String> {
+    migrate_data_files_inner(old_dir, new_dir, migrate_unknown, true)
 }
 
 #[tauri::command]
@@ -1299,6 +1782,294 @@ mod tests {
         assert!(result.unwrap_err().contains("不安全"));
         // 源保持原状
         assert!(old.join("history_a.json").is_file());
+    }
+
+    // -------- 本地搜索索引随数据目录迁移 --------
+
+    fn write_search_config(root: &Path, index_dir: &Path) {
+        let cfg = LocalSearchConfig {
+            index_dir: index_dir.to_string_lossy().to_string(),
+        };
+        write_file(
+            root,
+            "local_search_config.json",
+            &serde_json::to_string_pretty(&cfg).unwrap(),
+        );
+    }
+
+    fn read_search_config(root: &Path) -> LocalSearchConfig {
+        let raw = std::fs::read_to_string(root.join("local_search_config.json")).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    fn assert_no_migration_leftovers(dir: &Path) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            assert!(
+                !name.starts_with(".ai-go-migrate-"),
+                "不应残留迁移临时目录: {}",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn migrate_default_local_search_index_and_empty_config() {
+        let base = TempDir::new().unwrap();
+        let old = base.path().join("old");
+        let new = base.path().join("new");
+        std::fs::create_dir(&old).unwrap();
+        write_file(&old, "history_a.json", "[]");
+        write_search_config(&old, Path::new(""));
+        std::fs::create_dir_all(old.join("local_search")).unwrap();
+        write_file(&old.join("local_search"), "index.redb", "DBDATA");
+        write_file(&old.join("local_search"), "roots.json", "{\"roots\":[]}");
+        write_file(&old.join("local_search"), "nested_dir_note.txt", "keep");
+
+        let count = migrate_data_files(
+            old.to_string_lossy().to_string(),
+            new.to_string_lossy().to_string(),
+            None,
+        )
+        .unwrap();
+
+        // history + config + 3 个索引目录内文件
+        assert_eq!(count, 5);
+        assert_eq!(
+            std::fs::read_to_string(new.join("local_search").join("index.redb")).unwrap(),
+            "DBDATA"
+        );
+        assert!(new.join("local_search").join("roots.json").is_file());
+        assert!(new.join("history_a.json").is_file());
+        assert!(!old.join("local_search").exists());
+        assert!(!old.join("local_search_config.json").exists());
+        assert_eq!(read_search_config(&new).index_dir, "");
+        assert_no_migration_leftovers(&old);
+        assert_no_migration_leftovers(&new);
+    }
+
+    #[test]
+    fn migrate_custom_search_index_inside_old_rewrites_config_path() {
+        let base = TempDir::new().unwrap();
+        let old = base.path().join("old");
+        let new = base.path().join("new");
+        std::fs::create_dir(&old).unwrap();
+        let old_index = old.join("myindex");
+        std::fs::create_dir_all(old_index.join("sub")).unwrap();
+        write_file(&old_index, "index.redb", "CUSTOM-DB");
+        write_file(&old_index.join("sub"), "roots.json", "{}");
+        write_search_config(&old, &old_index);
+        write_file(&old, "history_a.json", "[]");
+
+        let count = migrate_data_files(
+            old.to_string_lossy().to_string(),
+            new.to_string_lossy().to_string(),
+            None,
+        )
+        .unwrap();
+
+        // config + history + index.redb + sub/roots.json
+        assert_eq!(count, 4);
+        let new_index = new.join("myindex");
+        assert_eq!(
+            std::fs::read_to_string(new_index.join("index.redb")).unwrap(),
+            "CUSTOM-DB"
+        );
+        assert!(new_index.join("sub").join("roots.json").is_file());
+        assert_eq!(
+            read_search_config(&new).index_dir,
+            new_index.to_string_lossy().to_string()
+        );
+        assert!(!old_index.exists());
+        assert!(!old.join("local_search_config.json").exists());
+        assert_no_migration_leftovers(&old);
+        assert_no_migration_leftovers(&new);
+    }
+
+    #[test]
+    fn migrate_nested_custom_search_index_moves_whole_top_directory() {
+        let base = TempDir::new().unwrap();
+        let old = base.path().join("old");
+        let new = base.path().join("new");
+        std::fs::create_dir(&old).unwrap();
+        let old_index = old.join("store").join("deep").join("index");
+        std::fs::create_dir_all(&old_index).unwrap();
+        write_file(&old_index, "index.redb", "DEEP-DB");
+        write_file(&old.join("store"), "sibling.dat", "keep");
+        write_search_config(&old, &old_index);
+
+        let count = migrate_data_files(
+            old.to_string_lossy().to_string(),
+            new.to_string_lossy().to_string(),
+            None,
+        )
+        .unwrap();
+
+        // config + sibling.dat + index.redb
+        assert_eq!(count, 3);
+        let new_index = new.join("store").join("deep").join("index");
+        assert_eq!(
+            std::fs::read_to_string(new_index.join("index.redb")).unwrap(),
+            "DEEP-DB"
+        );
+        assert_eq!(
+            std::fs::read_to_string(new.join("store").join("sibling.dat")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            read_search_config(&new).index_dir,
+            new_index.to_string_lossy().to_string()
+        );
+        assert!(!old.join("store").exists());
+        assert_no_migration_leftovers(&old);
+        assert_no_migration_leftovers(&new);
+    }
+
+    #[test]
+    fn migrate_external_custom_search_index_keeps_config_and_directory() {
+        let base = TempDir::new().unwrap();
+        let old = base.path().join("old");
+        let new = base.path().join("new");
+        let external = base.path().join("external_index");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        write_file(&external, "index.redb", "EXTERNAL-DB");
+        write_search_config(&old, &external);
+        write_file(&old, "history_a.json", "[]");
+
+        let count = migrate_data_files(
+            old.to_string_lossy().to_string(),
+            new.to_string_lossy().to_string(),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(count, 2);
+        assert_eq!(
+            std::fs::read_to_string(external.join("index.redb")).unwrap(),
+            "EXTERNAL-DB"
+        );
+        assert_eq!(
+            read_search_config(&new).index_dir,
+            external.to_string_lossy().to_string()
+        );
+        assert!(!old.join("local_search_config.json").exists());
+        assert_no_migration_leftovers(&old);
+        assert_no_migration_leftovers(&new);
+    }
+
+    #[test]
+    fn migrate_rejects_broken_search_config_without_touching_anything() {
+        let base = TempDir::new().unwrap();
+        let old = base.path().join("old");
+        let new = base.path().join("new");
+        std::fs::create_dir(&old).unwrap();
+        write_file(&old, "history_a.json", "[]");
+        write_file(&old, "local_search_config.json", "{ broken");
+        std::fs::create_dir(old.join("local_search")).unwrap();
+        write_file(&old.join("local_search"), "index.redb", "DB");
+
+        let err = migrate_data_files(
+            old.to_string_lossy().to_string(),
+            new.to_string_lossy().to_string(),
+            None,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("无法解析"));
+        assert!(old.join("history_a.json").is_file());
+        assert!(old.join("local_search_config.json").is_file());
+        assert_eq!(
+            std::fs::read_to_string(old.join("local_search").join("index.redb")).unwrap(),
+            "DB"
+        );
+        assert!(!new.exists());
+    }
+
+    #[test]
+    fn migrate_rejects_search_index_equal_to_data_dir() {
+        let base = TempDir::new().unwrap();
+        let old = base.path().join("old");
+        let new = base.path().join("new");
+        std::fs::create_dir(&old).unwrap();
+        write_file(&old, "history_a.json", "[]");
+        write_search_config(&old, &old);
+
+        let err = migrate_data_files(
+            old.to_string_lossy().to_string(),
+            new.to_string_lossy().to_string(),
+            None,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("数据目录本身"));
+        assert!(old.join("history_a.json").is_file());
+        assert!(old.join("local_search_config.json").is_file());
+        assert!(!new.exists());
+    }
+
+    #[test]
+    fn migrate_refuses_destination_conflict_with_zero_changes() {
+        let base = TempDir::new().unwrap();
+        let old = base.path().join("old");
+        let new = base.path().join("new");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::create_dir_all(old.join("local_search")).unwrap();
+        write_file(&old, "history_a.json", "[]");
+        write_search_config(&old, Path::new(""));
+        write_file(&old.join("local_search"), "index.redb", "OLD-DB");
+        std::fs::create_dir_all(new.join("local_search")).unwrap();
+        write_file(&new.join("local_search"), "keep.redb", "KEEP");
+
+        let err = migrate_data_files(
+            old.to_string_lossy().to_string(),
+            new.to_string_lossy().to_string(),
+            Some(true),
+        )
+        .unwrap_err();
+
+        assert!(err.contains("同名项"));
+        // 源全部原样
+        assert!(old.join("history_a.json").is_file());
+        assert!(old.join("local_search_config.json").is_file());
+        assert_eq!(
+            std::fs::read_to_string(old.join("local_search").join("index.redb")).unwrap(),
+            "OLD-DB"
+        );
+        // 目标已有内容原样，且没有搬进任何其它项
+        assert_eq!(
+            std::fs::read_to_string(new.join("local_search").join("keep.redb")).unwrap(),
+            "KEEP"
+        );
+        assert!(!new.join("history_a.json").exists());
+        assert!(!new.join("local_search_config.json").exists());
+        assert!(!new.join("local_search").join("index.redb").exists());
+        assert_no_migration_leftovers(&old);
+        assert_no_migration_leftovers(&new);
+    }
+
+    #[test]
+    fn preview_marks_custom_search_index_dir_as_known() {
+        let base = TempDir::new().unwrap();
+        let old = base.path().join("old");
+        let new = base.path().join("new");
+        std::fs::create_dir(&old).unwrap();
+        let old_index = old.join("myindex");
+        std::fs::create_dir(&old_index).unwrap();
+        write_file(&old_index, "index.redb", "DB");
+        write_search_config(&old, &old_index);
+
+        let preview = preview_data_migration(
+            old.to_string_lossy().to_string(),
+            new.to_string_lossy().to_string(),
+        )
+        .unwrap();
+        let known_names: Vec<String> = preview.known.iter().map(|e| e.name.clone()).collect();
+        assert!(known_names.contains(&"local_search_config.json".to_string()));
+        assert!(known_names.contains(&"myindex".to_string()));
+        assert!(preview.unknown.is_empty());
+        // 预览只读
+        assert!(old_index.join("index.redb").is_file());
     }
 
     // -------- 结构一致性 --------

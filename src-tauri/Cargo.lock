@@ -50,6 +50,7 @@ dependencies = [
  "gtk",
  "jwalk",
  "kensaku-vendor",
+ "libc",
  "mysql",
  "native-tls",
  "once_cell",

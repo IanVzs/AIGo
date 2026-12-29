@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
@@ -88,6 +88,52 @@ static SCANNING: AtomicBool = AtomicBool::new(false);
 static CANCEL_SCAN: AtomicBool = AtomicBool::new(false);
 static SCAN_SEEN: AtomicU64 = AtomicU64::new(0);
 static SCAN_INDEXED: AtomicU64 = AtomicU64::new(0);
+
+/// 本地搜索操作闸门：普通扫描/查询/状态读取持读锁；数据目录迁移持写锁，
+/// 迁移期间独占本地搜索，确保索引库句柄能被真正关闭、不会有写入落进被搬走的库。
+static OP_GATE: LazyLock<RwLock<()>> = LazyLock::new(|| RwLock::new(()));
+
+fn search_read_guard() -> Result<RwLockReadGuard<'static, ()>, String> {
+    OP_GATE
+        .read()
+        .map_err(|_| "本地搜索状态锁异常".to_string())
+}
+
+/// 数据目录迁移期间持有：独占本地搜索并保持索引库关闭，Drop 后恢复正常操作
+/// （下一次操作会按 `store_dir()` 自动重新打开索引库）。
+pub struct LocalSearchMigrationGuard {
+    _write: RwLockWriteGuard<'static, ()>,
+}
+
+/// 仅供数据目录迁移调用：等待在途查询/状态读取结束后取得独占权，
+/// 拒绝迁移正在进行的扫描，并关闭 `index.redb` 句柄。
+pub fn suspend_for_data_migration() -> Result<LocalSearchMigrationGuard, String> {
+    if SCANNING.load(Ordering::SeqCst) {
+        return Err(
+            "本地搜索正在扫描索引，请等待扫描完成或取消扫描后再迁移数据目录".to_string(),
+        );
+    }
+    let write = OP_GATE
+        .write()
+        .map_err(|_| "本地搜索状态锁异常".to_string())?;
+    // 等锁期间可能有扫描刚启动并卡在读锁上，拿到写锁后再确认一次。
+    if SCANNING.load(Ordering::SeqCst) {
+        return Err(
+            "本地搜索正在扫描索引，请等待扫描完成或取消扫描后再迁移数据目录".to_string(),
+        );
+    }
+    let mut store = STORE
+        .lock()
+        .map_err(|_| "本地搜索状态锁异常".to_string())?;
+    // 已持写锁：不存在在途查询持有的 Arc<Database>，这里 drop 的就是最后一个句柄。
+    store.db = None;
+    store.dir = PathBuf::new();
+    store.files = Arc::new(Vec::new());
+    store.root_names.clear();
+    store.loaded = false;
+    drop(store);
+    Ok(LocalSearchMigrationGuard { _write: write })
+}
 
 /// 每批写入索引的文件数：分批提交避免长事务，也避免一次性处理整盘时内存/锁时间暴涨。
 const SCAN_BATCH: usize = 500;
@@ -449,7 +495,14 @@ fn is_volume_root(path: &Path) -> bool {
         && components.next().is_none()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn is_volume_root(path: &Path) -> bool {
+    use std::path::Component;
+    let mut components = path.components();
+    matches!(components.next(), Some(Component::RootDir)) && components.next().is_none()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn is_volume_root(_path: &Path) -> bool {
     false
 }
@@ -520,6 +573,20 @@ fn prune_roots_for(roots: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
 
+    // Linux：整盘根 `/` 时跳过伪文件系统（/proc /sys /dev /run）与系统启动、
+    // 恢复目录，避免扫描虚拟文件系统条目或卡在设备/内核接口上。
+    #[cfg(target_os = "linux")]
+    {
+        for root in roots.iter().filter(|root| is_volume_root(root)) {
+            for name in ["proc", "sys", "dev", "run", "boot", "lost+found"] {
+                let dir = root.join(name);
+                if !explicitly_wanted(&dir) {
+                    prunes.push(dir);
+                }
+            }
+        }
+    }
+
     prunes.sort();
     prunes.dedup();
     prunes
@@ -527,7 +594,7 @@ fn prune_roots_for(roots: &[PathBuf]) -> Vec<PathBuf> {
 
 /// 云盘占位文件：读内容会触发下载（OneDrive 等），只索引名字不读正文。
 #[cfg(windows)]
-fn is_cloud_placeholder(meta: &fs::Metadata) -> bool {
+fn is_cloud_placeholder(_path: &Path, meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
     const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
@@ -535,14 +602,79 @@ fn is_cloud_placeholder(meta: &fs::Metadata) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn is_cloud_placeholder(meta: &fs::Metadata) -> bool {
+fn is_cloud_placeholder(_path: &Path, meta: &fs::Metadata) -> bool {
     use std::os::macos::fs::MetadataExt;
     const SF_DATALESS: u32 = 0x4000_0000;
     meta.st_flags() & SF_DATALESS != 0
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-fn is_cloud_placeholder(_meta: &fs::Metadata) -> bool {
+/// Linux 没有 Windows `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` / macOS
+/// `SF_DATALESS` 那样统一的逐文件「云端占位」属性，无法判断某个文件是否仅
+/// 在云端。退而识别挂载类型：FUSE（rclone / sshfs / gvfs / s3fs 等）与常见
+/// 网络文件系统上的文件，读取正文可能触发远端拉取或长时间阻塞，统一按占位
+/// 文件处理——只索引文件名与元数据，不读正文。
+#[cfg(target_os = "linux")]
+fn is_cloud_placeholder(path: &Path, _meta: &fs::Metadata) -> bool {
+    match statfs_magic(path) {
+        Some(magic) => is_remote_fs_magic(magic),
+        // statfs 失败（路径刚被删除、权限异常等）时保守地不读正文。
+        None => true,
+    }
+}
+
+/// 取路径所在挂载的文件系统魔数；`statfs` 失败返回 `None`。
+#[cfg(target_os = "linux")]
+fn statfs_magic(path: &Path) -> Option<u32> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` 是以 NUL 结尾的有效 C 字符串，`buf` 在调用期间可写；
+    // `statfs` 成功时初始化整个结构体。
+    let mut buf = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    let rc = unsafe { libc::statfs(c_path.as_ptr(), buf.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `rc == 0` 表示内核已写入完整的 `statfs` 结构。
+    let buf = unsafe { buf.assume_init() };
+    Some(buf.f_type as u32)
+}
+
+/// 这些文件系统属于远端 / 用户态挂载，读取正文可能触发网络请求或阻塞。
+#[cfg(target_os = "linux")]
+fn is_remote_fs_magic(magic: u32) -> bool {
+    // 数值取自 Linux UAPI `include/uapi/linux/magic.h`（libc 未全部导出）。
+    const FUSE_SUPER_MAGIC: u32 = 0x6573_5546;
+    const CIFS_MAGIC_NUMBER: u32 = 0xFF53_4D42;
+    const SMB2_MAGIC_NUMBER: u32 = 0xFE53_4D42;
+    const SMB_SUPER_MAGIC: u32 = 0x0000_517B;
+    const NFS_SUPER_MAGIC: u32 = 0x0000_6969;
+    const AFS_SUPER_MAGIC: u32 = 0x5346_414F;
+    const CODA_SUPER_MAGIC: u32 = 0x7375_7245;
+    const NCP_SUPER_MAGIC: u32 = 0x0000_564C;
+    const NINE_P_SUPER_MAGIC: u32 = 0x0102_1997;
+    const CEPH_SUPER_MAGIC: u32 = 0x00C3_6400;
+    const VBOXSF_SUPER_MAGIC: u32 = 0x786F_4256;
+    const GLUSTERFS_SUPER_MAGIC: u32 = 0x5265_4973;
+    matches!(
+        magic,
+        FUSE_SUPER_MAGIC
+            | CIFS_MAGIC_NUMBER
+            | SMB2_MAGIC_NUMBER
+            | SMB_SUPER_MAGIC
+            | NFS_SUPER_MAGIC
+            | AFS_SUPER_MAGIC
+            | CODA_SUPER_MAGIC
+            | NCP_SUPER_MAGIC
+            | NINE_P_SUPER_MAGIC
+            | CEPH_SUPER_MAGIC
+            | VBOXSF_SUPER_MAGIC
+            | GLUSTERFS_SUPER_MAGIC
+    )
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn is_cloud_placeholder(_path: &Path, _meta: &fs::Metadata) -> bool {
     false
 }
 
@@ -563,7 +695,8 @@ fn is_unpopulated_cloud_dir(meta: &fs::Metadata) -> bool {
 
 #[cfg(target_os = "macos")]
 fn is_unpopulated_cloud_dir(meta: &fs::Metadata) -> bool {
-    meta.is_dir() && is_cloud_placeholder(meta)
+    // macOS 的占位判断只看 metadata，不依赖路径。
+    meta.is_dir() && is_cloud_placeholder(Path::new(""), meta)
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -683,6 +816,9 @@ fn process_batch(
 }
 
 fn scan_all() -> Result<LocalSearchState, String> {
+    // 整个扫描期间持读锁：数据目录迁移必须等扫描结束（或直接拒绝），
+    // 不能搬走一个正在被写入的索引库。
+    let _gate = search_read_guard()?;
     let roots = load_roots();
     SCAN_SEEN.store(0, Ordering::Relaxed);
     SCAN_INDEXED.store(0, Ordering::Relaxed);
@@ -776,11 +912,12 @@ fn scan_all() -> Result<LocalSearchState, String> {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
+            let cloud = is_cloud_placeholder(&path, &meta);
             walk_files.push(WalkFile {
                 path,
                 size: meta.len(),
                 mtime: mtime_secs(&meta),
-                cloud: is_cloud_placeholder(&meta),
+                cloud,
             });
         }
         let ignore_set = IgnoreSet::from_directories(&dirs);
@@ -967,6 +1104,7 @@ pub fn local_search_get_config() -> LocalSearchConfig {
 
 #[tauri::command]
 pub fn local_search_set_index_dir(path: String) -> Result<LocalSearchConfig, String> {
+    let _gate = search_read_guard()?;
     let cfg = LocalSearchConfig {
         index_dir: path.trim().to_string(),
     };
@@ -991,13 +1129,17 @@ pub fn local_search_set_index_dir(path: String) -> Result<LocalSearchConfig, Str
 #[tauri::command]
 pub async fn local_search_state() -> Result<LocalSearchState, String> {
     // 用 async + spawn_blocking，避免同步命令占用主线程（扫描收尾写库时短暂持锁）
-    tokio::task::spawn_blocking(build_state)
+    tokio::task::spawn_blocking(|| {
+        let _gate = search_read_guard()?;
+        build_state()
+    })
         .await
         .map_err(|e| format!("读取状态异常: {}", e))?
 }
 
 #[tauri::command]
 pub fn local_search_add_root(path: String) -> Result<LocalSearchState, String> {
+    let _gate = search_read_guard()?;
     let raw = PathBuf::from(path.trim());
     if !raw.is_dir() {
         return Err(format!("目录不存在：{}", raw.display()));
@@ -1021,6 +1163,7 @@ pub fn local_search_add_root(path: String) -> Result<LocalSearchState, String> {
 
 #[tauri::command]
 pub fn local_search_remove_root(path: String) -> Result<LocalSearchState, String> {
+    let _gate = search_read_guard()?;
     let mut roots = load_roots();
     let before = roots.len();
     roots.retain(|r| !same_path(r, &path));
@@ -1125,6 +1268,8 @@ fn run_query(
     limit: Option<u32>,
     offset: Option<u32>,
 ) -> Result<SearchPage, String> {
+    // 查询全程持读锁：内容匹配在锁外并行读库，期间索引库不能被迁移搬走。
+    let _gate = search_read_guard()?;
     let started = Instant::now();
     let q_orig = query.trim().to_string();
     let q = q_orig.to_lowercase();

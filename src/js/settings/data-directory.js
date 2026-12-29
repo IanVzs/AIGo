@@ -5,7 +5,7 @@
  *   [层 1] 目标黑名单：check_data_dir_safety 拦系统根 / 用户 home /
  *          XDG 顶层 / 开发目录
  *   [层 2] 源与目标嵌套：preview_data_migration 的 nesting_error
- *   [层 3] 源==目标：后端 migrate_data_files 直接 noop
+ *   [层 3] 源==目标：后端 migrate_data_directory 直接 noop
  *   [层 4] 分类识别：默认只搬 known (.json/.jsonl)，勾选后一并搬 unknown
  *
  * 全局函数：selectDataDirectory()（HTML 里被 onclick 引用）
@@ -229,12 +229,12 @@
     try {
       var invoke = SettingsTauri.getApi().invoke;
       var oldDir = currentDataDir;
-      var migratedCount = await invoke('migrate_data_files', {
+      // 迁移与书签写入/切换由后端同一事务完成：失败会回滚，不会出现“文件搬了但目录没切”。
+      var migratedCount = await invoke('migrate_data_directory', {
         oldDir: oldDir,
         newDir: newDir,
         migrateUnknown: includeUnknown,
       });
-      await invoke('set_data_directory', { newDir: newDir });
       currentDataDir = newDir;
       document.getElementById('data-directory-input').value = newDir;
       await loadDataStats();

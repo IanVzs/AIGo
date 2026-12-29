@@ -198,7 +198,7 @@ pub fn run() {
             // 配置目录命令
             commands::get_data_directory,
             commands::set_data_directory,
-            commands::migrate_data_files,
+            commands::migrate_data_directory,
             commands::get_data_files_info,
             commands::check_data_dir_safety,
             commands::preview_data_migration,
