@@ -373,14 +373,58 @@
     }
   }
 
+  // ---------- 本地搜索索引路径 ----------
+  async function loadSearchIndexDir() {
+    var input = document.getElementById('search-index-dir-input');
+    if (!input) return;
+    try {
+      var cfg = await SettingsTauri.getApi().invoke('local_search_get_config');
+      input.value = cfg.index_dir || '';
+    } catch (e) {
+      console.error('加载本地搜索索引路径失败:', e);
+    }
+  }
+
+  async function selectSearchIndexDirectory() {
+    var api;
+    try {
+      api = SettingsTauri.getApi();
+      var selected = await api.dialogOpen({
+        directory: true,
+        multiple: false,
+        defaultPath: currentDataDir,
+      });
+      if (!selected) return;
+      var cfg = await api.invoke('local_search_set_index_dir', { path: selected });
+      document.getElementById('search-index-dir-input').value = cfg.index_dir || '';
+      await showAlertModal('已设置', '本地搜索索引将保存到：\n' + selected + '\n\n若新目录里还没有索引，请到「本地搜索」页点击「扫描索引」。', 'success');
+    } catch (e) {
+      console.error('选择本地搜索索引目录失败:', e);
+      await showAlertModal('出错', String(e), 'error');
+    }
+  }
+
+  async function resetSearchIndexDirectory() {
+    try {
+      var cfg = await SettingsTauri.getApi().invoke('local_search_set_index_dir', { path: '' });
+      document.getElementById('search-index-dir-input').value = '';
+      await showAlertModal('已恢复默认', '本地搜索索引将保存到数据目录下的 local_search', 'success');
+    } catch (e) {
+      await showAlertModal('出错', String(e), 'error');
+    }
+  }
+
   global.selectDataDirectory = selectDataDirectory;
   global.selectArtifactDirectory = selectArtifactDirectory;
   global.resetArtifactDirectory = resetArtifactDirectory;
+  global.selectSearchIndexDirectory = selectSearchIndexDirectory;
+  global.resetSearchIndexDirectory = resetSearchIndexDirectory;
 
   global.SettingsDataDirectory = {
     init: function () {
       loadDataDirectory();
       loadArtifactDir();
+      loadSearchIndexDir();
     },
   };
 })(window);

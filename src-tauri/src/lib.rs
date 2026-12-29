@@ -275,6 +275,8 @@ pub fn run() {
             commands::probe::stop_probe_loop,
             commands::probe::probe_connection_now,
             // 本地搜索（文件名 + 文本正文）
+            commands::local_search::local_search_get_config,
+            commands::local_search::local_search_set_index_dir,
             commands::local_search::local_search_state,
             commands::local_search::local_search_add_root,
             commands::local_search::local_search_remove_root,

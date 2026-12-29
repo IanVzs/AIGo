@@ -9,13 +9,11 @@
 //! 元数据全量缓存在内存里做快速过滤；正文按需从库里取，不常驻内存。
 //! 语义 / OCR 等模型按「首次按需下载」策略留作后续迭代，这里不引入任何模型。
 //!
-//! 路径约定：本项目自研逻辑都收在本文件 + `web` 侧 `js/tools/local-search-tool.js`；
-//! 以后若要并入上游仓库的源码，统一放到 `src-tauri/src/vendor/<repo>/` 并保留其原始
-//! 目录结构与 LICENSE，只在本文件里做适配，方便持续跟进上游提交。
+//! 忽略规则（`.gitignore` 等）与文本抽取直接使用 `src-tauri/vendor/kensaku/`
+//! 下从 yjid/kensaku（MIT）原样迁入的上游 crate `kensaku-vendor`；本文件只做适配层。
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -28,6 +26,8 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
 use super::config::get_data_dir;
+use kensaku_vendor::indexer::extract::text as kensaku_text;
+use kensaku_vendor::indexer::ignore::IgnoreSet;
 
 /// 单个文本文件最多读取并索引的字节数（超出部分不检索）。
 const MAX_CONTENT_BYTES: u64 = 256 * 1024;
@@ -75,8 +75,33 @@ static SCANNING: AtomicBool = AtomicBool::new(false);
 static SCAN_SEEN: AtomicU64 = AtomicU64::new(0);
 static SCAN_INDEXED: AtomicU64 = AtomicU64::new(0);
 
+/// 本地搜索索引路径配置（`<数据目录>/local_search_config.json`）。
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct LocalSearchConfig {
+    /// 索引目录；为空时回退到 `<数据目录>/local_search`
+    #[serde(default)]
+    pub index_dir: String,
+}
+
+fn config_file() -> PathBuf {
+    get_data_dir().join("local_search_config.json")
+}
+
+fn load_index_config() -> LocalSearchConfig {
+    fs::read_to_string(config_file())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
 fn store_dir() -> PathBuf {
-    get_data_dir().join("local_search")
+    let cfg = load_index_config();
+    let dir = cfg.index_dir.trim();
+    if dir.is_empty() {
+        get_data_dir().join("local_search")
+    } else {
+        PathBuf::from(dir)
+    }
 }
 
 fn roots_file() -> PathBuf {
@@ -361,13 +386,9 @@ fn extract_text(path: &Path, name: &str, ext: &str, size: u64) -> Option<String>
     if size == 0 || size > MAX_INDEX_FILE_SIZE || !is_text_file(name, ext) {
         return None;
     }
-    let file = File::open(path).ok()?;
-    let mut buf = Vec::new();
-    file.take(MAX_CONTENT_BYTES).read_to_end(&mut buf).ok()?;
-    if buf.is_empty() || buf.contains(&0) {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&buf);
+    // 文本 / Markdown / RTF 抽取复用 kensaku 的实现（UTF-16 BOM、二进制判定、
+    // Markdown 清理等，见 vendor/kensaku/indexer/extract/text.rs）。
+    let text = kensaku_text::extract_text(path, MAX_CONTENT_BYTES as usize)?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         None
@@ -423,18 +444,33 @@ fn scan_all() -> Result<LocalSearchState, String> {
                     true
                 });
 
+            // kensaku 的忽略规则在遍历之后应用（与上游一致）：先收集目录与文件，
+            // 再用 `.gitignore` / `.cursorignore` / `.kensakuignore` 过滤文件。
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            let mut candidates: Vec<(PathBuf, fs::Metadata)> = Vec::new();
             for entry in walker.flatten() {
-                if !entry.file_type().is_file() {
+                if entry.file_type().is_dir() {
+                    dirs.push(normalize_path(entry.path()));
                     continue;
                 }
-                let path = normalize_path(entry.path());
-                let ps = path_text(&path);
-                if !seen.insert(ps.clone()) {
+                if !entry.file_type().is_file() {
                     continue;
                 }
                 let Ok(metadata) = entry.metadata() else {
                     continue;
                 };
+                candidates.push((normalize_path(entry.path()), metadata));
+            }
+            let ignore_set = IgnoreSet::from_directories(&dirs);
+
+            for (path, metadata) in candidates {
+                if ignore_set.is_ignored(&path, false) {
+                    continue;
+                }
+                let ps = path_text(&path);
+                if !seen.insert(ps.clone()) {
+                    continue;
+                }
                 let size = metadata.len();
                 let mtime = mtime_secs(&metadata);
                 SCAN_SEEN.fetch_add(1, Ordering::Relaxed);
@@ -445,7 +481,9 @@ fn scan_all() -> Result<LocalSearchState, String> {
                     }
                 }
 
-                let name = entry.file_name().to_string_lossy().to_string();
+                let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else {
+                    continue;
+                };
                 let dir = path.parent().map(path_text).unwrap_or_default();
                 let ext = ext_of(&name);
                 let content = extract_text(&path, &name, &ext, size);
@@ -588,6 +626,33 @@ fn make_snippet(content: &str, q: &str) -> Option<String> {
         out.push('…');
     }
     Some(out)
+}
+
+#[tauri::command]
+pub fn local_search_get_config() -> LocalSearchConfig {
+    load_index_config()
+}
+
+#[tauri::command]
+pub fn local_search_set_index_dir(path: String) -> Result<LocalSearchConfig, String> {
+    let cfg = LocalSearchConfig {
+        index_dir: path.trim().to_string(),
+    };
+    let file = config_file();
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {}", e))?;
+    }
+    let json =
+        serde_json::to_string_pretty(&cfg).map_err(|e| format!("序列化配置失败: {}", e))?;
+    fs::write(&file, json).map_err(|e| format!("写入配置失败: {}", e))?;
+    // 释放旧目录的库句柄，下一次操作会按新目录重新打开（新目录里已有索引会直接复用）。
+    if let Ok(mut guard) = STORE.lock() {
+        guard.dir = PathBuf::new();
+        guard.db = None;
+        guard.files.clear();
+        guard.loaded = false;
+    }
+    Ok(cfg)
 }
 
 #[tauri::command]

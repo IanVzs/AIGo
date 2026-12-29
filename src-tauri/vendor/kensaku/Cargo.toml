@@ -1,0 +1,14 @@
+[package]
+name = "kensaku-vendor"
+version = "1.0.21"
+edition = "2024"
+description = "Vendored modules from yjid/kensaku (MIT), unmodified, for aigo local search"
+license = "MIT"
+publish = false
+
+[lib]
+name = "kensaku_vendor"
+path = "src/lib.rs"
+
+[dependencies]
+regex = "1"

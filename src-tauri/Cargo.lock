@@ -48,6 +48,7 @@ dependencies = [
  "curl",
  "dirs 5.0.1",
  "gtk",
+ "kensaku-vendor",
  "mysql",
  "native-tls",
  "once_cell",
@@ -2455,6 +2456,13 @@ checksum = "5dea2b27dd239b2556ed7a25ba842fe47fd602e7fc7433c2a8d6106d4d9edd70"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "kensaku-vendor"
+version = "1.0.21"
+dependencies = [
+ "regex",
 ]
 
 [[package]]

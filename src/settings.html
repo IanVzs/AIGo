@@ -976,6 +976,17 @@
         </div>
         <div class="setting-item">
           <div>
+            <div class="setting-label">本地搜索索引路径</div>
+            <div class="setting-description">本地搜索的索引数据库存放位置；留空则使用数据目录下的 local_search</div>
+          </div>
+          <div class="setting-path">
+            <input type="text" id="search-index-dir-input" class="setting-path-input" placeholder="使用默认目录">
+            <button class="setting-path-btn" onclick="selectSearchIndexDirectory()">选择目录</button>
+            <button class="setting-path-btn" onclick="resetSearchIndexDirectory()" style="background:var(--bg-tertiary);color:var(--text-secondary);border:1px solid var(--border-color)">默认</button>
+          </div>
+        </div>
+        <div class="setting-item">
+          <div>
             <div class="setting-label">存储统计</div>
             <div class="setting-description">当前目录下的配置文件统计</div>
           </div>

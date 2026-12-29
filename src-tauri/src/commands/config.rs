@@ -349,6 +349,9 @@ fn classify_data_entries_impl(
             hidden.push(data_entry);
         } else if kind == "file" && is_known_data_file(&name) {
             known.push(data_entry);
+        } else if kind == "dir" && name == "local_search" {
+            // 本地搜索索引目录（默认位置）：随配置存储目录一起迁移
+            known.push(data_entry);
         } else {
             unknown.push(data_entry);
         }
@@ -594,6 +597,26 @@ pub fn migrate_data_files(
         let src = old_path.join(&entry.name);
         let dst = new_path.join(&entry.name);
 
+        // 本地搜索索引目录：递归搬走（目录内的 redb 库、roots.json 一并迁移）
+        if src.is_dir() && entry.name == "local_search" {
+            let src_res = resolve_lenient(&src);
+            let dst_res = resolve_lenient(&dst);
+            if src_res == dst_res {
+                continue;
+            }
+            match migrate_dir_tree(&src, &dst) {
+                Ok(n) => {
+                    migrated_count += n;
+                    println!("[CONFIG] 迁移目录: {:?}（{} 个文件）", entry.name, n);
+                }
+                Err(e) => {
+                    failures.push(format!("迁移目录 {:?} 失败: {}", entry.name, e));
+                    println!("[CONFIG] 迁移目录失败 {:?}: {}", entry.name, e);
+                }
+            }
+            continue;
+        }
+
         // 只搬顶层文件（含 known .json/.jsonl，以及 migrate_unknown 时的 unknown 顶层文件）；
         // unknown 里的子目录 / 非常规文件跳过——避免递归展开陷阱。
         if !src.is_file() {
@@ -640,6 +663,52 @@ pub fn migrate_data_files(
     }
 
     Ok(migrated_count)
+}
+
+/// 递归复制 `src` 到 `dst`，每复制成功一个文件就删除源文件，最后清理空的源目录。
+fn migrate_dir_tree(src: &Path, dst: &Path) -> Result<usize, String> {
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("创建目标目录 {} 失败: {}", dst.display(), e))?;
+    let mut count = 0usize;
+    let mut stack = vec![src.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rel = dir.strip_prefix(src).map_err(|e| e.to_string())?;
+        let target_dir = dst.join(rel);
+        fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("创建目录 {} 失败: {}", target_dir.display(), e))?;
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| format!("读取目录 {} 失败: {}", dir.display(), e))?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let dest = target_dir.join(entry.file_name());
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                fs::copy(&p, &dest).map_err(|e| format!("复制 {} 失败: {}", p.display(), e))?;
+                fs::remove_file(&p).map_err(|e| format!("删除源文件 {} 失败: {}", p.display(), e))?;
+                count += 1;
+            }
+        }
+    }
+    // 自底向上清理已经空了的源目录
+    let mut all_dirs = Vec::new();
+    let mut scan = vec![src.to_path_buf()];
+    while let Some(d) = scan.pop() {
+        all_dirs.push(d.clone());
+        if let Ok(entries) = fs::read_dir(&d) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    scan.push(p);
+                }
+            }
+        }
+    }
+    all_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    for d in all_dirs {
+        let _ = fs::remove_dir(&d);
+    }
+    Ok(count)
 }
 
 #[tauri::command]
